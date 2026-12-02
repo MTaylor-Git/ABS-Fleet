@@ -3,8 +3,9 @@
 Fleet records for Arkansas Beverage Sales: one app for the desktop and the phone.
 
 - **Board of lots.** Hot Springs and Morrilton (add or rename locations in Settings). Every truck,
-  trailer, box truck, van and car is a tile with its own picture in one flat colour style: semi tractor,
-  box trailer, box truck, high-roof cargo van and compact car (the make & model shows under it). Drag a tile to another lot to move
+  trailer, box truck, van and car is a tile with its own picture (made in Canva, `icons/vehicles/`): red
+  semi tractor, Budweiser box trailer, Budweiser box truck with a blue cab, and a white Budweiser
+  cargo van and car. The make & model shows under each picture. Drag a tile to another lot to move
   it. On a phone, press and hold a tile, then drop it on a location in the bar at the bottom. Each
   move is logged, and **Undo** is offered right after.
 - **Vehicle page.** Tap a tile to see New ID, ID #, year, make & model, VIN (copy button), tag,

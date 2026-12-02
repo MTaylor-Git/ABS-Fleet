@@ -1,13 +1,18 @@
-// Vehicle drawings: one picture per type, each a well-formed SVG.
+// Vehicle pictures: one per type, each file present in icons/vehicles/.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { vehicleSvg } from '../js/icons.js';
+import { existsSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import { vehicleSvg, VEHICLE_PICTURES } from '../js/icons.js';
 
-test('every type draws one SVG with no unfilled placeholders', () => {
+const root = fileURLToPath(new URL('..', import.meta.url));
+
+test('every vehicle type has its picture file', () => {
   for (const type of ['truck', 'trailer', 'box', 'van', 'car']) {
-    const svg = vehicleSvg(type);
-    assert.match(svg, /^<svg [^>]*viewBox="0 0 160 80"/);
-    assert.equal((svg.match(/<svg/g) || []).length, 1);
-    assert.doesNotMatch(svg, /undefined|NaN|\$\{/);
+    assert.ok(VEHICLE_PICTURES[type], type);
+    assert.ok(existsSync(root + VEHICLE_PICTURES[type]), VEHICLE_PICTURES[type]);
+    const html = vehicleSvg(type);
+    assert.match(html, new RegExp('src="' + VEHICLE_PICTURES[type] + '"'));
+    assert.match(html, /alt="[^"]+"/);
   }
 });
