@@ -12,7 +12,7 @@ import {
 } from './model.js';
 import { vehicleSvg, icon } from './icons.js';
 
-const APP_VERSION = '1.0.0';
+const APP_VERSION = '1.1.0';
 const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -183,7 +183,7 @@ function tileHtml(v) {
   const status = v.status && v.status !== 'Active' ? '<span class="badge ' + (v.status === 'In Shop' ? 'shop' : 'oos') + '">' + esc(v.status) + '</span>' : '';
   const meta = [v.driver, v.tag].filter(Boolean).map(esc).join(' · ');
   return '<button type="button" class="tile" data-id="' + v.id + '" style="--tc:' + t.color + '" aria-label="' + esc(displayName(v)) + ', ' + esc(t.label) + '">' +
-    '<span class="tile-art">' + vehicleSvg(v.type) + '</span>' +
+    '<span class="tile-art">' + vehicleSvg(v.type, { make: v.makeModel }) + '</span>' +
     '<span class="tile-id">' + esc(displayName(v)) + '</span>' +
     '<span class="tile-sub">' + esc([v.year, v.makeModel].filter(Boolean).join(' ') || t.label) + '</span>' +
     (meta ? '<span class="tile-meta">' + meta + '</span>' : '') +
@@ -410,7 +410,7 @@ function vehicleSheetHtml() {
   else if (sheet.tab === 'history') body = historyTabHtml(v);
   else body = detailsHtml(v);
   return '<div class="sheet-inner">' +
-    head({ art: vehicleSvg(v.type), title: displayName(v), sub: [v.year, v.makeModel].filter(Boolean).join(' ') || t.label, tags, color: t.color }) +
+    head({ art: vehicleSvg(v.type, { make: v.makeModel }), title: displayName(v), sub: [v.year, v.makeModel].filter(Boolean).join(' ') || t.label, tags, color: t.color }) +
     (sheet.mode === 'edit' ? '' : '<nav class="tabs" role="tablist">' + tabs.map(([k, l, i]) => '<button type="button" role="tab" class="tab' + (sheet.tab === k ? ' on' : '') + '" data-tab="' + k + '" aria-selected="' + (sheet.tab === k) + '">' + icon(i) + '<span>' + esc(l) + '</span></button>').join('') + '</nav>') +
     '<div class="sheet-body">' + body + '</div></div>';
 }

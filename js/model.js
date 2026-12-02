@@ -178,7 +178,7 @@ export function inferType({ unitId, makeModel, section, explicit } = {}) {
   const id = String(unitId || '').toUpperCase().replace(/^NEW\s+/, '').trim();
   if (/^TL\d/.test(id)) return 'trailer';
   if (/^BT\d/.test(id)) return 'box';
-  if (/^T\d/.test(id)) return /\bbox\b/.test(mm) ? 'box' : 'truck';
+  if (/^TR?\d/.test(id)) return /\bbox\b/.test(mm) ? 'box' : 'truck';
   if (/^V\d/.test(id)) return 'van';
   if (/^C\d/.test(id)) return 'car';
   if (/trailer|great dane|hackney|wabash|utility/.test(mm)) return 'trailer';
@@ -290,6 +290,7 @@ const HEADER_RULES = [
   ['inspectionDue', /inspection/],
   ['samsaraRepair', /samsara.*(repair|relocat)/],
   ['samsara', /samsara/],
+  ['repairStatus', /repair\s*status/],
   ['unitId', /^new\s*id|^unit(\s*(id|#|no\.?))?$|^vehicle\s*id/],
   ['oldId', /^(old\s*)?id\s*\\?#?$/],
   ['year', /^year$/],
@@ -327,7 +328,7 @@ const text = (v) => (v === null || v === undefined ? '' : v instanceof Date ? pa
 function sectionOf(row) {
   const cells = (row || []).map(text).filter(Boolean);
   if (cells.length !== 1) return null;
-  return /^(vehicles|tractors?|trucks?|trailers?|box\s*trucks?|vans?|cars?)$/i.test(cells[0]) ? cells[0] : null;
+  return /^(vehicles|tractors?|trucks?|trailers?|box\s*trucks?|vans?|cars?|utility equipment|equipment|warehouse)$/i.test(cells[0]) ? cells[0] : null;
 }
 
 function statusFrom(notes, explicit) {
@@ -335,33 +336,69 @@ function statusFrom(notes, explicit) {
   const hit = STATUSES.find((s) => s.toLowerCase() === ex);
   if (hit) return hit;
   const n = String(notes || '').toLowerCase();
-  if (/\b(in|at)\s+(the\s+)?shop\b|being repaired/.test(n)) return 'In Shop';
+  if (/\b(in|at)\s+(the\s+)?shop\b|being repaired|\bat (rush|river valley)\b|\bwrecked\b/.test(n)) return 'In Shop';
   if (/out of service|\boos\b/.test(n)) return 'Out of Service';
   return '';
 }
 
-// sheets: [{ name, rows: [[cell, ...], ...] }] -> { rows: [partial vehicle + _location], skipped }
+// "Confirmed Working", "Good", "YES" -> Yes; "No Feed", "Disconnected",
+// "Gateway offline" -> Needs Repair; "Not in Samsara", "NO" -> No.
+export function samsaraFrom(text) {
+  const t = String(text || '').toLowerCase().trim();
+  if (!t) return '';
+  if (/not (found )?in samsara/.test(t)) return 'No';
+  if (/no feed|disconnect|offline|no camera|repair|wiring|battery|blocking/.test(t)) return 'Needs Repair';
+  if (/^y(es)?\b|confirmed|working|^good\b/.test(t)) return 'Yes';
+  if (/^no?\b/.test(t)) return 'No';
+  return '';
+}
+
+// Forklifts, pallet jacks, floor scrubbers and the like on the same sheets.
+const EQUIPMENT = /fork\s*lift|pallet\s*jack|walk(ie)?\s*rider|\brider\b|scrub|scrubber|srubber|scruber|sweeper/i;
+// Sheets that list vehicles no longer in the fleet.
+const SKIP_SHEET = /sold|decommission|retired|inactive|undoc/i;
+// The New ID, without a label in front: "6BAY-T091082" -> T091082,
+// "22724-V174665" -> V174665 (route 724), "NEW T259783" -> T259783.
+export function cleanUnitId(v) {
+  const raw = text(v).toUpperCase().replace(/^NEW\s+/, '').replace(/\s+/g, ' ').trim();
+  const m = /(?:^|[-\s])((?:TL|BT|TR|T|V|C)\d{5,})$/.exec(raw);
+  return m ? m[1] : raw;
+}
+
+// sheets: [{ name, rows: [[cell, ...], ...] }] -> [partial vehicle + _location]
+// Sheets named for a place (Hot Springs, Morrilton) are read first and set
+// the location; a sheet with a generic name (Sheet1) only fills in blanks for
+// vehicles found on them (unless there are no named sheets at all).
 export function parseWorkbookRows(sheets) {
+  const usable = (sheets || []).filter((sh) => !SKIP_SHEET.test(sh.name || ''));
+  const generic = (sh) => /^sheet\s*\d*$/i.test(sh.name || '');
+  const ordered = usable.filter((sh) => !generic(sh)).concat(usable.filter(generic));
   const found = [];
-  for (const sheet of sheets || []) {
-    const genericName = /^sheet\s*\d*$/i.test(sheet.name || '');
+  for (const sheet of ordered) {
+    const genericName = generic(sheet);
     let map = null, section = '';
     for (const row of sheet.rows || []) {
       const m = mapHeaderRow(row);
       if (isHeaderMap(m)) { map = m; section = ''; continue; }
       const sec = sectionOf(row);
       if (sec) { section = sec; continue; }
-      if (!map) continue;
+      if (!map || /equipment|warehouse/i.test(section)) continue;
       const get = (k) => (k in map ? row[map[k]] : undefined);
-      const unitId = text(get('unitId')).replace(/^new\s+/i, '').toUpperCase();
+      const unitId = cleanUnitId(get('unitId'));
       const vin = normVin(get('vin'));
-      if (!(vin.length >= 6 || /^[A-Z]{1,2}\d{4,}$/.test(unitId))) continue;
-      const notes = text(get('notes'));
+      const makeModel = text(get('makeModel')).replace(/\s+/g, ' ');
+      if (EQUIPMENT.test(makeModel)) continue;
+      if (!(vin.length >= 11 || /^(TL|BT|TR|T|V|C)\d{4,}$/.test(unitId))) continue;
+      const samsaraText = text(get('samsara'));
+      const repair = text(get('repairStatus'));
+      const sam = samsaraFrom(samsaraText);
+      const notes = [text(get('notes')), repair ? 'Repair status: ' + repair : '',
+        samsaraText && sam !== 'Yes' && !/^(y|yes|n|no)$/i.test(samsaraText) ? 'Samsara: ' + samsaraText : ''].filter(Boolean).join('\n');
       const rec = {
         unitId,
         oldId: text(get('oldId')),
         year: parseNumberLoose(get('year')),
-        makeModel: text(get('makeModel')).replace(/\s+/g, ' '),
+        makeModel,
         vin,
         tag: text(get('tag')),
         driver: text(get('driver')),
@@ -374,36 +411,39 @@ export function parseWorkbookRows(sheets) {
         nextServiceDate: parseDateLoose(get('nextServiceDate')),
         nextServiceMiles: parseNumberLoose(get('nextServiceMiles')),
         notes,
-        status: statusFrom(notes, get('status'))
+        status: statusFrom([notes, samsaraText].join(' '), get('status'))
       };
-      const sam = text(get('samsara')).toLowerCase();
-      const samFix = text(get('samsaraRepair')).toLowerCase();
-      rec.samsara = sam.startsWith('y') ? (samFix.startsWith('y') ? 'Needs Repair' : 'Yes') : sam.startsWith('n') ? 'No' : '';
+      rec.samsara = /^y/i.test(text(get('samsaraRepair'))) && sam === 'Yes' ? 'Needs Repair' : sam;
       rec.type = inferType({ unitId, makeModel: rec.makeModel, section, explicit: text(get('type')) });
       const loc = text(get('location'));
       rec._location = loc || (genericName ? '' : String(sheet.name || '').trim());
+      rec._supplementOnly = genericName;
       if (rec.year !== null && (rec.year < 1950 || rec.year > 2100)) rec.year = null;
       found.push(rec);
     }
   }
   // Combine rows for the same vehicle (VIN, else New ID): first non-empty value wins.
+  const anyNamed = found.some((r) => !r._supplementOnly);
   const byVin = new Map(), byId = new Map();
   const out = [];
   for (const r of found) {
     const sameId = r.unitId && byId.get(r.unitId);
     const cur = (r.vin && byVin.get(r.vin)) || (sameId && !(r.vin && sameId.vin && sameId.vin !== r.vin) ? sameId : null);
     if (!cur) {
+      if (r._supplementOnly && anyNamed) continue;
       if (r.vin) byVin.set(r.vin, r);
       if (r.unitId) byId.set(r.unitId, r);
       out.push(r);
       continue;
     }
     for (const [k, v] of Object.entries(r)) {
+      if (k === '_supplementOnly') continue;
       if ((cur[k] === '' || cur[k] === null || cur[k] === undefined) && v !== '' && v !== null && v !== undefined) cur[k] = v;
     }
     if (cur.vin && !byVin.has(cur.vin)) byVin.set(cur.vin, cur);
     if (cur.unitId && !byId.has(cur.unitId)) byId.set(cur.unitId, cur);
   }
+  for (const r of out) delete r._supplementOnly;
   return out;
 }
 

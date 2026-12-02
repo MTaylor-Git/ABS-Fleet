@@ -1,60 +1,182 @@
 // Side-view drawings of each vehicle type (facing right), for the lot tiles,
-// the drag ghost and the detail page. Body colour comes from the type.
+// the drag ghost and the detail page. Body colour comes from the type; the
+// make & model picks the cab / trailer style (variantFor).
 import { typeById } from './model.js';
 
-const wheel = (x, y = 50, r = 7) =>
-  `<circle cx="${x}" cy="${y}" r="${r}" fill="#1f2328" stroke="#7d8692" stroke-width="1.2"/><circle cx="${x}" cy="${y}" r="${r * 0.42}" fill="#c9ced6"/>`;
+// All drawings share a 160 x 66 canvas, ground line at y 66, wheels centred
+// on y 56. Shapes are drawn from scratch to resemble the trucks in the fleet
+// (no logos or names): a long-hood day cab like a Peterbilt, a sloped-hood
+// medium-duty cab like a Freightliner M2, side-bay beverage trailers and box
+// trailers, cab-over and conventional box trucks, a cutaway moving van with
+// the box over the cab, and a small compact sedan.
 const GLASS = '#cfe6ff';
+const GLASS_DARK = '#9fc7ee';
+const CHROME = '#dfe4ea';
+const CHROME_DARK = '#9aa3ad';
+const FRAME = '#2f343b';
+const DARK = '#1f2328';
+const shade = 'rgba(0,0,0,.16)';
+const shine = 'rgba(255,255,255,.28)';
+
+const wheel = (x, r = 9, y = 56) =>
+  `<circle cx="${x}" cy="${y}" r="${r}" fill="${DARK}" stroke="#7d8692" stroke-width="1.1"/>` +
+  `<circle cx="${x}" cy="${y}" r="${r * 0.55}" fill="${CHROME}" stroke="${CHROME_DARK}" stroke-width=".8"/>` +
+  `<circle cx="${x}" cy="${y}" r="${r * 0.2}" fill="${CHROME_DARK}"/>`;
+const dual = (x) => wheel(x) + `<circle cx="${x}" cy="56" r="2.2" fill="#6b7480"/>`;
+const shadow = (x1, x2) => `<ellipse cx="${(x1 + x2) / 2}" cy="65" rx="${(x2 - x1) / 2}" ry="1.6" fill="rgba(0,0,0,.18)"/>`;
+const mudflap = (x) => `<rect x="${x}" y="50" width="3" height="12" rx="1" fill="${DARK}"/>`;
+
+// --- truck cabs (facing right; the cab's back wall at x = bx) ---
+// Long flat hood, vertical chrome grille, air cleaner and tall stack.
+function cabLongHood(c, bx = 60) {
+  return `
+    <rect x="${bx - 7}" y="2" width="4.5" height="50" rx="2" fill="${CHROME}" stroke="${CHROME_DARK}" stroke-width=".7"/>
+    <rect x="${bx - 8}" y="20" width="6.5" height="9" rx="1.5" fill="${CHROME_DARK}"/>
+    <path d="M${bx} 52V13q0-4 4-4h27q3 0 4 3l6 15v25z" fill="${c}"/>
+    <path d="M${bx + 5} 13h25l5 13h-30z" fill="${GLASS}"/><path d="M${bx + 5} 13h8l-3 13h-5z" fill="${shine}"/>
+    <path d="M${bx + 3} 29h29v19h-29z" fill="none" stroke="${shade}" stroke-width="1.2"/>
+    <rect x="${bx + 24}" y="32" width="5" height="1.8" rx=".9" fill="${CHROME_DARK}"/>
+    <rect x="${bx + 38}" y="12" width="2.2" height="15" rx="1" fill="${DARK}"/><rect x="${bx + 37}" y="12" width="4.5" height="7" rx="1" fill="#3b4048"/>
+    <path d="M${bx + 41} 26h44q4 0 5 3v23h-49z" fill="${c}"/>
+    <rect x="${bx + 41}" y="26" width="49" height="3" fill="${shine}"/>
+    <rect x="${bx + 44}" y="31" width="5" height="15" rx="2.5" fill="${CHROME}" stroke="${CHROME_DARK}" stroke-width=".7"/>
+    <path d="M${bx + 54} 33h16M${bx + 54} 36h16M${bx + 54} 39h16" stroke="${shade}" stroke-width="1.2"/>
+    <rect x="${bx + 87}" y="27" width="6" height="22" rx="1" fill="${CHROME}" stroke="${CHROME_DARK}" stroke-width=".7"/>
+    <path d="M${bx + 89} 29v18M${bx + 91} 29v18" stroke="${CHROME_DARK}" stroke-width=".8"/>
+    <path d="M${bx + 60} 52q2-14 14-14q12 0 14 14z" fill="${shade}"/>
+    <circle cx="${bx + 82}" cy="37" r="2.6" fill="#fff6c2" stroke="${CHROME_DARK}" stroke-width=".7"/>
+    <rect x="${bx + 84}" y="48" width="13" height="6" rx="1.5" fill="${CHROME}" stroke="${CHROME_DARK}" stroke-width=".7"/>
+    <rect x="${bx + 14}" y="49" width="22" height="9" rx="4.5" fill="${CHROME}" stroke="${CHROME_DARK}" stroke-width=".7"/>`;
+}
+// Medium-duty conventional: big windshield, short sloped hood.
+function cabSloped(c, bx = 60) {
+  return `
+    <rect x="${bx - 6}" y="10" width="4" height="40" rx="2" fill="${CHROME}" stroke="${CHROME_DARK}" stroke-width=".7"/>
+    <path d="M${bx} 52V14q0-5 5-5h25q4 0 6 3l10 15q22 2 36 8q6 3 6 9v8z" fill="${c}"/>
+    <path d="M${bx + 5} 13h24q3 0 4 2l8 11h-36z" fill="${GLASS}"/><path d="M${bx + 5} 13h8l-3 13h-5z" fill="${shine}"/>
+    <path d="M${bx + 3} 29h31v19h-31z" fill="none" stroke="${shade}" stroke-width="1.2"/>
+    <rect x="${bx + 26}" y="32" width="5" height="1.8" rx=".9" fill="${CHROME_DARK}"/>
+    <rect x="${bx + 40}" y="11" width="2.2" height="15" rx="1" fill="${DARK}"/><rect x="${bx + 39}" y="11" width="4.5" height="7" rx="1" fill="#3b4048"/>
+    <path d="M${bx + 46} 28q20 2 34 8" stroke="${shine}" stroke-width="2" fill="none"/>
+    <path d="M${bx + 52} 52q2-13 13-13q11 0 13 13z" fill="${shade}"/>
+    <rect x="${bx + 84}" y="36" width="5" height="11" rx="1" fill="#3b4048"/>
+    <rect x="${bx + 81}" y="37" width="4" height="4" rx="1" fill="#fff6c2"/>
+    <rect x="${bx + 79}" y="48" width="14" height="6" rx="1.5" fill="${CHROME}" stroke="${CHROME_DARK}" stroke-width=".7"/>
+    <rect x="${bx + 12}" y="49" width="20" height="8" rx="4" fill="${CHROME}" stroke="${CHROME_DARK}" stroke-width=".7"/>`;
+}
+// Flat-front cab-over (Hino / Isuzu / UD style) for box trucks.
+function cabOver(c, bx = 108) {
+  return `
+    <path d="M${bx} 52V14q0-4 4-4h30q6 0 7 6l2 30v6z" fill="${c}"/>
+    <path d="M${bx + 5} 14h18v15h-18z" fill="${GLASS}"/>
+    <path d="M${bx + 27} 14h13q3 0 4 3l2 12h-19z" fill="${GLASS}"/><path d="M${bx + 27} 14h6l-2 15h-4z" fill="${shine}"/>
+    <rect x="${bx + 44}" y="34" width="6" height="12" rx="1" fill="#3b4048"/>
+    <rect x="${bx + 43}" y="30" width="5" height="3.5" rx="1" fill="#fff6c2"/>
+    <rect x="${bx + 38}" y="48" width="15" height="6" rx="1.5" fill="${CHROME}" stroke="${CHROME_DARK}" stroke-width=".7"/>
+    <path d="M${bx + 3} 32h22v16h-22z" fill="none" stroke="${shade}" stroke-width="1.2"/>`;
+}
 
 const BODIES = {
-  // Single (day) cab tractor: cab, hood, fifth wheel, tandem drive axles.
-  truck: (c) => `
-    <rect x="8" y="40" width="108" height="5" rx="1" fill="#3b4048"/>
-    <rect x="12" y="36" width="30" height="4" rx="1" fill="#5b616b"/>
-    <rect x="55" y="6" width="3.5" height="34" rx="1.5" fill="#8a9099"/>
-    <path d="M60 44V14q0-3 3-3h27l8 15h14q4 0 4 4v14z" fill="${c}"/>
-    <path d="M65 15h23l6 11H65z" fill="${GLASS}"/>
-    <rect x="113" y="31" width="3" height="10" fill="#1f2328" opacity=".35"/>
-    <rect x="60" y="30" width="56" height="2.5" fill="#fff" opacity=".35"/>
-    ${wheel(22)}${wheel(38)}${wheel(102)}`,
-  // Box trailer on its landing gear, rear tandem axle.
-  trailer: (c) => `
-    <rect x="6" y="8" width="112" height="34" rx="2" fill="${c}"/>
-    <rect x="6" y="8" width="112" height="6" rx="2" fill="#fff" opacity=".18"/>
-    <rect x="12" y="24" width="100" height="3" fill="#fff" opacity=".35"/>
-    <rect x="6" y="42" width="112" height="3" fill="#3b4048"/>
-    <rect x="92" y="45" width="3" height="8" fill="#5b616b"/><rect x="88" y="52" width="11" height="2.5" rx="1" fill="#5b616b"/>
-    ${wheel(18)}${wheel(33)}`,
-  // Straight box truck: box body plus cab.
-  box: (c) => `
-    <rect x="6" y="8" width="72" height="36" rx="2" fill="${c}"/>
-    <rect x="6" y="8" width="72" height="6" rx="2" fill="#fff" opacity=".18"/>
-    <rect x="6" y="42" width="110" height="4" fill="#3b4048"/>
-    <path d="M80 44V20q0-3 3-3h15l9 13h5q4 0 4 4v10z" fill="${c}" opacity=".92"/>
-    <path d="M85 21h12l6 9H85z" fill="${GLASS}"/>
-    <rect x="113" y="34" width="3" height="8" fill="#1f2328" opacity=".35"/>
-    ${wheel(24)}${wheel(100)}`,
-  // High-roof cargo van.
+  // Single cab tractor: long-hood (Peterbilt-like) or sloped-hood (Freightliner-like).
+  truck: (c, v) => `
+    ${shadow(6, 154)}
+    <rect x="6" y="47" width="${v === 'long' ? 144 : 136}" height="5" rx="1" fill="${FRAME}"/>
+    <rect x="10" y="42" width="36" height="5" rx="1" fill="#5b616b"/><rect x="18" y="39" width="20" height="3" rx="1.5" fill="#3b4048"/>
+    ${mudflap(48)}
+    ${v === 'long' ? cabLongHood(c, 58) : cabSloped(c, 58)}
+    ${dual(21)}${dual(40)}${wheel(v === 'long' ? 132 : 128)}`,
+
+  // Trailer facing right (king pin end at the right). Side-bay beverage trailer
+  // (roll-up bay doors) or a plain box (dry van) trailer.
+  trailer: (c, v) => {
+    const doors = v === 'bay'
+      ? [0, 1, 2, 3, 4].map((i) => {
+        const x = 12 + i * 27;
+        return `<rect x="${x}" y="11" width="23" height="31" rx="1.5" fill="#f4f6f8" stroke="${shade}" stroke-width=".8"/>` +
+          [16, 21, 26, 31, 36].map((y) => `<path d="M${x + 1} ${y}h21" stroke="#c5ccd6" stroke-width=".9"/>`).join('') +
+          `<rect x="${x + 9}" y="38" width="5" height="2" rx="1" fill="${CHROME_DARK}"/>`;
+      }).join('')
+      : `<rect x="4" y="22" width="148" height="6" fill="#fff" opacity=".55"/><rect x="4" y="30" width="148" height="2" fill="#fff" opacity=".35"/>`;
+    return `
+    ${shadow(4, 152)}
+    <rect x="4" y="6" width="148" height="40" rx="2.5" fill="${c}"/>
+    <rect x="4" y="6" width="148" height="5" rx="2.5" fill="${shine}"/>
+    ${doors}
+    <rect x="4" y="46" width="148" height="4" fill="${FRAME}"/>
+    <rect x="6" y="50" width="44" height="3" fill="#3b4048"/>
+    ${mudflap(52)}
+    <rect x="114" y="50" width="3" height="11" fill="#5b616b"/><rect x="110" y="60" width="11" height="2.5" rx="1" fill="#5b616b"/>
+    <rect x="146" y="50" width="4" height="4" fill="#3b4048"/>
+    ${dual(17)}${dual(36)}`;
+  },
+
+  // Straight box truck: box body plus a conventional or cab-over cab.
+  box: (c, v) => {
+    const coe = v === 'coe';
+    const w = coe ? 100 : 80;
+    // The conventional cab is the truck's sloped cab at 80 % size, no stack.
+    const cab = coe ? cabOver(c, 106)
+      : `<g transform="translate(86 10.4) scale(.8)">${cabSloped(c, 0).replace(/<rect x="-6" y="10"[^>]*\/>/, '')}</g>`;
+    return `
+    ${shadow(4, 158)}
+    <rect x="4" y="4" width="${w}" height="42" rx="2" fill="#f4f6f8" stroke="#c5ccd6" stroke-width="1"/>
+    <rect x="4" y="30" width="${w}" height="8" fill="${c}"/>
+    <rect x="4" y="4" width="${w}" height="4" rx="2" fill="${c}" opacity=".35"/>
+    <rect x="4" y="46" width="${coe ? 150 : 84}" height="5" fill="${FRAME}"/>
+    ${mudflap(38)}
+    ${cab}
+    ${dual(24)}${wheel(coe ? 134 : 142)}`;
+  },
+
+  // Cutaway moving van: box body that reaches over the cab, van-style cab.
   van: (c) => `
-    <path d="M8 44V16q0-6 6-6h68q8 0 13 7l11 13q10 1 10 8v6z" fill="${c}"/>
-    <path d="M86 15h1q4 0 7 4l8 10H86z" fill="${GLASS}"/>
-    <rect x="66" y="15" width="16" height="12" rx="1.5" fill="${GLASS}"/>
-    <rect x="8" y="31" width="104" height="2.5" fill="#fff" opacity=".35"/>
-    <rect x="62" y="15" width="1.5" height="28" fill="#1f2328" opacity=".2"/>
-    ${wheel(28)}${wheel(94)}`,
-  // Car / SUV.
+    ${shadow(4, 158)}
+    <path d="M4 48V8q0-4 4-4h120q8 0 8 8v14h-30v22z" fill="#f4f6f8" stroke="#c5ccd6" stroke-width="1"/>
+    <path d="M4 34h102v8H4z" fill="${c}"/>
+    <path d="M106 26h30" stroke="#c5ccd6" stroke-width="1"/>
+    <path d="M118 6q14 0 17 8" stroke="${c}" stroke-width="3" fill="none" opacity=".55"/>
+    <rect x="4" y="4" width="132" height="4" rx="2" fill="${c}" opacity=".3"/>
+    <path d="M106 52V27h25l12 12q12 1 14 7v6z" fill="${c}"/>
+    <path d="M110 29h18l9 10h-27z" fill="${GLASS}"/><path d="M110 29h6l-2 10h-4z" fill="${shine}"/>
+    <path d="M109 42h22v8" fill="none" stroke="${shade}" stroke-width="1.2"/>
+    <rect x="126" y="44" width="4" height="1.6" rx=".8" fill="${CHROME_DARK}"/>
+    <rect x="152" y="43" width="5" height="3" rx="1" fill="#fff6c2"/>
+    <rect x="148" y="49" width="11" height="5" rx="1.5" fill="${CHROME}" stroke="${CHROME_DARK}" stroke-width=".7"/>
+    <rect x="4" y="48" width="104" height="4" fill="${FRAME}"/>
+    ${mudflap(40)}
+    ${dual(26)}${wheel(138)}`,
+
+  // Small compact sedan.
   car: (c) => `
-    <path d="M8 44v-9q0-5 6-6l18-3 13-11q2-2 6-2h30q4 0 7 3l11 10 14 3q7 1 7 7v8z" fill="${c}"/>
-    <path d="M49 18h15v10H38z" fill="${GLASS}"/>
-    <path d="M68 18h12q2 0 4 2l8 8H68z" fill="${GLASS}"/>
-    <rect x="8" y="34" width="110" height="2.5" fill="#fff" opacity=".3"/>
-    ${wheel(30, 46)}${wheel(96, 46)}`
+    ${shadow(10, 154)}
+    <path d="M8 52v-9q0-6 7-7l26-4l17-12q4-3 9-3h30q6 0 10 3l15 12l22 4q10 2 10 10v6z" fill="${c}"/>
+    <path d="M60 21q2-1 5-1h13v12H47z" fill="${GLASS}"/>
+    <path d="M82 20h14q4 0 7 2l12 10H82z" fill="${GLASS}"/><path d="M82 20h6l-2 12h-4z" fill="${shine}"/>
+    <rect x="79" y="20" width="3" height="12" fill="${c}"/>
+    <path d="M46 34h72" stroke="${shine}" stroke-width="1.5"/>
+    <path d="M80 34v14M48 34q-2 7 0 14" stroke="${shade}" stroke-width="1.1" fill="none"/>
+    <rect x="66" y="37" width="6" height="1.8" rx=".9" fill="${shade}"/><rect x="98" y="37" width="6" height="1.8" rx=".9" fill="${shade}"/>
+    <path d="M146 38q6 1 8 5h-9z" fill="#fff6c2"/>
+    <path d="M8 40h6v5H8z" fill="#d23b3b"/>
+    <rect x="102" y="24" width="4" height="3" rx="1" fill="${DARK}"/>
+    <path d="M10 50h146" stroke="${DARK}" stroke-width="2" opacity=".35"/>
+    <path d="M23 52a13 13 0 0 1 26 0zM113 52a13 13 0 0 1 26 0z" fill="${DARK}" opacity=".55"/>
+    ${wheel(36, 10, 54)}${wheel(126, 10, 54)}`
 };
 
-export function vehicleSvg(type, { title = '', className = 'veh-svg' } = {}) {
+// Which drawing suits a vehicle, from its make & model.
+export function variantFor(type, makeModel = '') {
+  const m = String(makeModel || '').toLowerCase();
+  if (type === 'truck') return /peterbilt|peterbuilt|kenworth|mack|western star/.test(m) ? 'long' : 'sloped';
+  if (type === 'box') return /hino|isuzu|\bud\b|nissan|fuso|mitsubishi/.test(m) ? 'coe' : 'conv';
+  if (type === 'trailer') return /\bbay\b|\d\s*bay/.test(m) ? 'bay' : 'box';
+  return '';
+}
+
+export function vehicleSvg(type, { make = '', title = '', className = 'veh-svg' } = {}) {
   const t = typeById(type);
   const draw = BODIES[t.id] || BODIES.car;
-  return `<svg class="${className}" viewBox="0 0 124 58" role="img" aria-label="${t.label}${title ? ': ' + title : ''}">${draw(t.color)}</svg>`;
+  return `<svg class="${className}" viewBox="0 0 160 68" role="img" aria-label="${t.label}${title ? ': ' + title : ''}">${draw(t.color, variantFor(t.id, make))}</svg>`;
 }
 
 // Small line icons for buttons.

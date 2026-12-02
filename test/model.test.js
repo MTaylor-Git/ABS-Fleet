@@ -4,7 +4,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   suggestUnitId, inferType, parseMonthLoose, parseDateLoose, parseNumberLoose,
-  parseWorkbookRows, planImport, mergeData, mergeById, signature, vehicleAlerts, DEFAULT_LOCATIONS
+  parseWorkbookRows, planImport, mergeData, mergeById, signature, vehicleAlerts, DEFAULT_LOCATIONS, samsaraFrom, cleanUnitId
 } from '../js/model.js';
 
 test('New ID = type prefix + 2-digit year + last 4 of VIN', () => {
@@ -151,4 +151,71 @@ test('reminders: registration, DOT inspection, service miles', () => {
   assert.deepEqual(texts({ inspectionDue: '2026-11-30' }), ['bad: DOT inspection overdue (11/30/2026)']);
   assert.deepEqual(texts({ mileage: 99500, nextServiceMiles: 100000 }), ['warn: Service due in 500 mi']);
   assert.deepEqual(texts({ mileage: 100100, nextServiceMiles: 100000 }), ['bad: Service due at 100,000 mi']);
+});
+
+// The MASTER vehicle list layout: Samsara Review / Repair Status columns,
+// labels in front of the New ID, equipment rows, a sold sheet and an old
+// Sheet1 that must not bring sold vehicles back. Made-up vehicles.
+test('master list: sold sheet, equipment, ID labels, Samsara, shop', () => {
+  const rows = parseWorkbookRows([
+    { name: 'Sheet1', rows: [
+      ['Samsara Survey Location', 'Vehicle ID', 'YEAR', 'MAKE & MODEL', 'SERIAL', 'TAG ', 'Does Vehicle Have Samsara (Yes/No)'],
+      ['Hot Springs', 'C140009', 2014, 'Ford Edge', '2FMDK3GC5EBA00009', '600 AAB', 'NO'],
+      ['Hot Springs', 'V170001', 2017, 'Ford Transit Van', '1FTYE1ZM1HKA00001', 'OLD-TAG', 'YES']
+    ] },
+    { name: 'Hot Springs', rows: [
+      ['New ID (Type,Year,L4 VIN)', 'YEAR', 'MAKE & MODEL', 'SERIAL', 'TAG ', 'DRIVER', 'DECAL/ Color', 'Mileage', 'Mileage Updated:', 'Decal Completed: MTH / YR', 'Notes:', 'Registration Exp.', 'Samsara Review'],
+      ['VEHICLES'],
+      ['V170001', 2017, 'Ford Transit Van', '1FTYE1ZM1HKA00001', 'NEW-TAG', null, 'MUL', '85,622', '3/2/26', null, null, '7/31/26', 'Confirmed Working'],
+      ['Tractors'],
+      ['6BAY-T090002', 2009, 'International 400 6Bay', '1HTMMAAL59H000002', 'C00002', null, 'BUD', '214,599', '11/21/25', null, 'NEED TITLE', '7/31/26', 'Confirmed working'],
+      ['T120003', 2012, 'International 4400', '1HSMKAAN8CH000003', 'D00003', null, 'BLUE', '81,067', null, null, 'At Rush; wrecked', null, 'No Feed, Selling'],
+      ['Undocumented', null, null, null, 'C00004'],
+      ['TRAILERS'],
+      ['TL880005', 1988, 'Hackney 20 Bay', '1HHUTX322JM000005', 'PT000005', '761', 'BUD'],
+      [null, 2015, 'Toyota Forklift', '7FBCU15', '62918'],
+      [null, 2015, 'Yale Elec. Pallet Jack', 'A245N21257T']
+    ] },
+    { name: 'Morrilton', rows: [
+      ['New ID (Type,Year,L4 VIN)', 'Old ID #', 'YEAR', 'MAKE & MODEL', 'SERIAL', 'TAG ', 'DRIVER', 'DECAL/ Color', 'Mileage', 'Mileage Updated:', 'Decal Completed: MTH / YR', 'Notes:', 'Repair Status', 'VIN in Samsara'],
+      ['Tractors'],
+      ['22772-TR240006', null, 2024, 'Peterbuilt', '2XP8AJ8X4RM000006', 'H 00006', 'Rt 772', 'White', '16,395', '11/21/2025', null, null, null, 'Good'],
+      ['T110007', 61, 2011, 'International 4400', '1HMKAAN5BJ000007', 'D 00007', 'Spare', 'White', '96,297', null, null, 'At Shop, Needs Repair', 'Sell before 3/31', 'Gateway offline'],
+      ['Utility Equipment'],
+      [null, null, null, 'Yale Pallet Jack', 'A245606235V', null, 'Rt 771']
+    ] },
+    { name: 'ABS Sold-Decommissioned', rows: [
+      ['Location', 'New ID', 'Asset Type:', 'OLD ID #', 'YEAR', 'MAKE & MODEL', 'SERIAL'],
+      ['Hot Springs', 'C140009', 'Car', null, 2014, 'Ford Edge', '2FMDK3GC5EBA00009']
+    ] }
+  ]);
+  const by = Object.fromEntries(rows.map((r) => [r.unitId, r]));
+  assert.deepEqual(Object.keys(by).sort(), ['T090002', 'T110007', 'T120003', 'TL880005', 'TR240006', 'V170001']);
+  assert.equal(by.V170001.tag, 'NEW-TAG', 'the location sheet wins over the old Sheet1');
+  assert.equal(by.V170001.samsara, 'Yes');
+  assert.equal(by.V170001.regExp, '2026-07');
+  assert.equal(by.T090002.makeModel, 'International 400 6Bay');
+  assert.equal(by.T120003.status, 'In Shop');
+  assert.equal(by.T120003.samsara, 'Needs Repair');
+  assert.match(by.T120003.notes, /Samsara: No Feed, Selling/);
+  assert.equal(by.TR240006.type, 'truck');
+  assert.equal(by.TR240006._location, 'Morrilton');
+  assert.equal(by.T110007.status, 'In Shop');
+  assert.match(by.T110007.notes, /Repair status: Sell before 3\/31/);
+  assert.equal(by.T110007.oldId, '61');
+  assert.equal(by.TL880005.type, 'trailer');
+});
+
+test('Samsara wording and New ID labels', () => {
+  assert.equal(samsaraFrom('Confirmed Working'), 'Yes');
+  assert.equal(samsaraFrom('Good'), 'Yes');
+  assert.equal(samsaraFrom('YES'), 'Yes');
+  assert.equal(samsaraFrom('Not Found in Samsara'), 'No');
+  assert.equal(samsaraFrom('NO'), 'No');
+  assert.equal(samsaraFrom('Needs Wiring Repaired'), 'Needs Repair');
+  assert.equal(samsaraFrom('Dash cam disconnected'), 'Needs Repair');
+  assert.equal(cleanUnitId('6BAY-T091082'), 'T091082');
+  assert.equal(cleanUnitId('22724-V174665'), 'V174665');
+  assert.equal(cleanUnitId('NEW T259783'), 'T259783');
+  assert.equal(cleanUnitId('TR148702'), 'TR148702');
 });
