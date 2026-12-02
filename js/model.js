@@ -20,7 +20,7 @@
 // uses ("Type, Year, last 4 of VIN": V174660 = Van, 2017, VIN ...4660).
 export const TYPES = [
   { id: 'truck', label: 'Truck (Single Cab)', plural: 'Trucks', prefix: 'T', color: '#0070C0' },
-  { id: 'trailer', label: 'Trailer', plural: 'Trailers', prefix: 'TL', color: '#17375E' },
+  { id: 'trailer', label: 'Trailer', plural: 'Trailers', prefix: 'TL', color: '#0E7C86' },
   { id: 'box', label: 'Box Truck', plural: 'Box Trucks', prefix: 'BT', color: '#C55A11' },
   { id: 'van', label: 'Van', plural: 'Vans', prefix: 'V', color: '#2E7D32' },
   { id: 'car', label: 'Car / SUV', plural: 'Cars & SUVs', prefix: 'C', color: '#7030A0' }
