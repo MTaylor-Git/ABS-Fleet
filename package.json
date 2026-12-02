@@ -1,0 +1,11 @@
+{
+  "name": "abs-fleet",
+  "version": "1.0.0",
+  "private": true,
+  "description": "ABS Fleet: installable web app for fleet records (desktop and phone), synced through Google Drive.",
+  "type": "module",
+  "scripts": {
+    "test": "node --test test/*.test.js",
+    "start": "node test/serve.js"
+  }
+}

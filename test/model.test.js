@@ -1,0 +1,154 @@
+// Rules in js/model.js: New IDs, value parsing from the vehicle list, the
+// Excel import, reminders and the sync merge. Made-up vehicles only.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  suggestUnitId, inferType, parseMonthLoose, parseDateLoose, parseNumberLoose,
+  parseWorkbookRows, planImport, mergeData, mergeById, signature, vehicleAlerts, DEFAULT_LOCATIONS
+} from '../js/model.js';
+
+test('New ID = type prefix + 2-digit year + last 4 of VIN', () => {
+  assert.equal(suggestUnitId('van', 2017, '1FTYE1ZM1HKA00001'), 'V170001');
+  assert.equal(suggestUnitId('trailer', '2000', '1GRAA9621YB000002'), 'TL000002');
+  assert.equal(suggestUnitId('box', 2009, 'xxxx 0003'), 'BT090003');
+  assert.equal(suggestUnitId('truck', '', '123456'), '');
+});
+
+test('type from New ID, make & model, section', () => {
+  assert.equal(inferType({ unitId: 'TL123456' }), 'trailer');
+  assert.equal(inferType({ unitId: 'BT090001' }), 'box');
+  assert.equal(inferType({ unitId: 'T042239', makeModel: 'International Box' }), 'box');
+  assert.equal(inferType({ unitId: 'T128572', makeModel: 'Freightliner 16M' }), 'truck');
+  assert.equal(inferType({ unitId: 'NEW T259783' }), 'truck');
+  assert.equal(inferType({ unitId: 'V170001' }), 'van');
+  assert.equal(inferType({ unitId: 'C150001' }), 'car');
+  assert.equal(inferType({ makeModel: 'Great Dane 35\'' }), 'trailer');
+  assert.equal(inferType({ makeModel: 'Mystery', section: 'TRAILERS' }), 'trailer');
+  assert.equal(inferType({ explicit: 'Box Truck' }), 'box');
+});
+
+test('loose parsing of the vehicle list values', () => {
+  assert.equal(parseMonthLoose('Jul-25'), '2025-07');
+  assert.equal(parseMonthLoose('26-Mar'), '2026-03');
+  assert.equal(parseMonthLoose('25-Oct'), '2025-10');
+  assert.equal(parseMonthLoose(new Date(Date.UTC(2026, 0, 1))), '2026-01');
+  assert.equal(parseMonthLoose('Sep-25'), '2025-09');
+  assert.equal(parseMonthLoose(''), '');
+  assert.equal(parseDateLoose('6/18/25'), '2025-06-18');
+  assert.equal(parseDateLoose('11/21/2025'), '2025-11-21');
+  assert.equal(parseDateLoose(new Date(Date.UTC(2025, 5, 18))), '2025-06-18');
+  assert.equal(parseDateLoose(45826), '2025-06-18');
+  assert.equal(parseNumberLoose('77,946'), 77946);
+  assert.equal(parseNumberLoose('$1,234.50'), 1234.5);
+  assert.equal(parseNumberLoose('n/a'), null);
+});
+
+// Same layout as the ABS vehicle list: a sheet per location, heading row,
+// section rows, notes saying a truck is in the shop.
+const SHEETS = [
+  { name: 'Hot Springs', rows: [
+    ['New ID (Type,Year,L4 VIN)', 'ID #', 'YEAR', 'MAKE & MODEL', 'SERIAL', 'TAG ', 'DRIVER', 'DECAL/ Color', 'Mileage', 'Mileage Updated:', 'Decal Completed: MTH / YR', 'Notes:', 'Registration Exp.'],
+    ['VEHICLES'],
+    ['V170001', 1001, 2017, 'Ford Transit Van', '1FTYE1ZM1HKA00001', 'TST001', 'Pat Example', 'BUD', '77,946', '6/18/25', null, null, 'Jul-25'],
+    ['C150002', 116, 2015, 'Ford Escape', '1FMCU0F75FUA00002', '600 AAA', 'Line Cleaning', 'BUD', 208229, new Date(Date.UTC(2025, 5, 18)), null, null, 'Oct-25'],
+    ['Tractors'],
+    ['T120003', 22, 2012, 'Freightliner 16M', '1FUBCXDT3CHB00003', 'K00003', 'Spare', 'WHITE', '189,338', '6/18/25', null, 'In Shop, Needs Repair', null],
+    ['NEW T250004', null, 2025, 'Peterbilt', '2XP8AJ8X4TM000004', 'K00004', null, 'WHITE', '3,354', '11/21/25', null, null, 'Sep-25'],
+    ['TRAILERS'],
+    ['TL000005', 26, 2000, "Great Dane 36' Box", '1GRAA9621YB000005', 'PT000005', 'Spare', 'BUD', null, null, 2020, null, null]
+  ] },
+  { name: 'Morrilton', rows: [
+    ['New ID (Type,Year,L4 VIN)', 'Old ID #', 'YEAR', 'MAKE & MODEL', 'SERIAL', 'TAG ', 'DRIVER', 'DECAL/ Color', 'Mileage', 'Mileage Updated:', 'Decal Completed: MTH / YR', 'Notes:', 'Registration Date:'],
+    ['VEHICLES'],
+    ['V170006', 1765, 2017, 'Ford Transit Van', '1FTYE1ZM0HKA00006', 'TST006', 'Rt 724', 'Bud Light', '141,000', '11/21/2025', null, null, 'Jul-25']
+  ] },
+  { name: 'Sheet1', rows: [
+    ['Samsara Survey Location', 'Vehicle ID', 'YEAR', 'MAKE & MODEL', 'SERIAL', 'TAG ', 'DRIVER', 'DECAL/ Color', 'Notes:', 'Does Vehicle Have Samsara (Yes/No)', 'Does Samsara Need Repair or Relocation? (Yes/No)'],
+    ['Hot Springs', 'V170001', 2017, 'Ford Transit Van', '1FTYE1ZM1HKA00001', 'TST001', null, 'BUD', null, 'YES', 'YES'],
+    ['Hot Springs', 'C150002', 2015, 'Ford Escape', '1FMCU0F75FUA00002', '600 AAA', null, 'BUD', null, 'YES', 'NO']
+  ] },
+  { name: 'Service Records', rows: [
+    ['New ID', 'Location', 'Date', 'Mileage', 'Vendor', 'Cost'],
+    ['V170001', 'Hot Springs', '1/2/26', 99999, 'Shop', 50]
+  ] }
+];
+
+test('reads the vehicle list layout', () => {
+  const rows = parseWorkbookRows(SHEETS);
+  assert.equal(rows.length, 6);
+  const by = Object.fromEntries(rows.map((r) => [r.unitId, r]));
+  assert.equal(by.V170001.type, 'van');
+  assert.equal(by.V170001._location, 'Hot Springs');
+  assert.equal(by.V170001.mileage, 77946);
+  assert.equal(by.V170001.mileageUpdated, '2025-06-18');
+  assert.equal(by.V170001.regExp, '2025-07');
+  assert.equal(by.V170001.oldId, '1001');
+  assert.equal(by.V170001.samsara, 'Needs Repair', 'Samsara survey sheet fills in the Samsara column');
+  assert.equal(by.C150002.samsara, 'Yes');
+  assert.equal(by.C150002.mileageUpdated, '2025-06-18');
+  assert.equal(by.T120003.status, 'In Shop');
+  assert.equal(by.T120003.type, 'truck');
+  assert.ok(by.T250004, '"NEW " prefix dropped from the New ID');
+  assert.equal(by.TL000005.type, 'trailer');
+  assert.equal(by.TL000005.decalCompleted, '2020');
+  assert.equal(by.V170006._location, 'Morrilton');
+  assert.equal(by.V170006.oldId, '1765');
+  assert.equal(by.V170001.mileage, 77946, 'the service sheet is not read as vehicles');
+});
+
+test('import plan: add, update, move, new location', () => {
+  const rows = parseWorkbookRows(SHEETS);
+  const first = planImport({ vehicles: [], locations: DEFAULT_LOCATIONS }, rows, '2026-01-01T00:00:00.000Z');
+  assert.equal(first.summary.added, 6);
+  assert.deepEqual(first.addedLocations, []);
+  const v1 = first.vehicles.find((v) => v.unitId === 'V170001');
+  assert.equal(v1.location, 'hot-springs');
+  assert.equal(v1.status, 'Active');
+  assert.equal(first.vehicles.find((v) => v.unitId === 'V170006').location, 'morrilton');
+
+  // Same file again: nothing changes.
+  const again = planImport({ vehicles: first.vehicles, locations: DEFAULT_LOCATIONS }, rows);
+  assert.deepEqual(again.summary, { added: 0, updated: 0, unchanged: 6, noLocation: 0 });
+
+  // A newer list: V170001 now at Camden with more miles; blank cells keep values.
+  const newer = parseWorkbookRows([{ name: 'Camden', rows: [
+    ['New ID', 'YEAR', 'MAKE & MODEL', 'SERIAL', 'TAG', 'Mileage'],
+    ['V170001', 2017, 'Ford Transit Van', '1FTYE1ZM1HKA00001', null, '80,000']
+  ] }]);
+  const upd = planImport({ vehicles: first.vehicles, locations: DEFAULT_LOCATIONS }, newer, '2026-02-01T00:00:00.000Z');
+  assert.deepEqual(upd.addedLocations, ['Camden']);
+  assert.equal(upd.summary.updated, 1);
+  assert.equal(upd.vehicles[0].mileage, 80000);
+  assert.equal(upd.vehicles[0].tag, 'TST001');
+  assert.equal(upd.vehicles[0].location, 'camden');
+  assert.equal(upd.moves.length, 1);
+  assert.equal(upd.moves[0].from, 'hot-springs');
+});
+
+test('merge keeps the newest copy of each record, deletes included', () => {
+  const a = [{ id: '1', n: 'old', updatedAt: '2026-01-01T00:00:00Z' }, { id: '2', n: 'mine', updatedAt: '2026-01-03T00:00:00Z' }];
+  const b = [{ id: '1', n: 'new', updatedAt: '2026-01-02T00:00:00Z' }, { id: '3', n: 'theirs', updatedAt: '2026-01-01T00:00:00Z' }, { id: '2', deleted: true, updatedAt: '2026-01-02T00:00:00Z' }];
+  const m = Object.fromEntries(mergeById(a, b).map((r) => [r.id, r]));
+  assert.equal(m['1'].n, 'new');
+  assert.equal(m['2'].n, 'mine');
+  assert.ok(m['3']);
+  const local = { vehicles: a, services: [], moves: [], photos: [], meta: { locations: [], updatedAt: '2026-01-05' } };
+  const remote = { vehicles: b, services: [], moves: [], photos: [], meta: { locations: [{ id: 'x', name: 'X' }], updatedAt: '2026-01-04' } };
+  const merged = mergeData(local, remote);
+  assert.equal(merged.meta.updatedAt, '2026-01-05');
+  assert.notEqual(signature(merged), signature(remote));
+  assert.equal(signature(mergeData(merged, merged)), signature(merged));
+  assert.equal(mergeData(local, null).vehicles.length, 2);
+});
+
+test('reminders: registration, DOT inspection, service miles', () => {
+  const today = new Date(2026, 11, 1);   // Dec 1 2026
+  const texts = (v) => vehicleAlerts(v, today).map((a) => a.level + ': ' + a.text);
+  assert.deepEqual(texts({ regExp: '2025-07' }), ['bad: Registration expired Jul-25']);
+  assert.deepEqual(texts({ regExp: '2027-01' }), ['warn: Registration due Jan-27']);
+  assert.deepEqual(texts({ regExp: '2027-06' }), []);
+  assert.deepEqual(texts({ inspectionDue: '2026-12-20' }), ['warn: DOT inspection due 12/20/2026']);
+  assert.deepEqual(texts({ inspectionDue: '2026-11-30' }), ['bad: DOT inspection overdue (11/30/2026)']);
+  assert.deepEqual(texts({ mileage: 99500, nextServiceMiles: 100000 }), ['warn: Service due in 500 mi']);
+  assert.deepEqual(texts({ mileage: 100100, nextServiceMiles: 100000 }), ['bad: Service due at 100,000 mi']);
+});

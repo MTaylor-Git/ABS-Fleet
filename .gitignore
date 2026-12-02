@@ -1,0 +1,14 @@
+# Fleet data never goes in this public repository: it lives on the devices
+# and in Google Drive (My Drive / ABS Fleet).
+node_modules/
+*.xlsx
+*.xlsm
+*.xls
+*.csv
+*.pdf
+*.jpg
+*.jpeg
+*.heic
+ABS Fleet backup*.json
+fleet-data.json
+.DS_Store

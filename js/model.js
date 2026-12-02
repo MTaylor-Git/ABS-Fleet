@@ -1,0 +1,454 @@
+// ABS Fleet: the data model and every rule that doesn't touch the screen,
+// IndexedDB or Google Drive, so it can be tested in Node (test/model.test.js).
+//
+// Records (all synced through one fleet-data.json in Google Drive):
+//   vehicles  { id, unitId, oldId, type, year, makeModel, vin, tag, regExp,
+//               driver, decal, decalCompleted, mileage, mileageUpdated, status,
+//               location, samsara, inspectionDue, nextServiceDate,
+//               nextServiceMiles, notes, createdAt, updatedAt, deleted? }
+//   services  { id, vehicleId, date, mileage, vendor, category, description,
+//               cost, invoiceNo, photoIds[], updatedAt, deleted? }
+//   moves     { id, vehicleId, from, to, at, note, updatedAt, deleted? }
+//   photos    { id, vehicleId, serviceId?, kind: 'vehicle'|'receipt', caption,
+//               takenAt, driveId?, driveTrashed?, updatedAt, deleted? }
+//   meta      { locations: [{ id, name }], updatedAt }
+// Each record carries updatedAt (ISO time). Syncing keeps, per id, the copy
+// changed last; a delete is a record with deleted: true so it syncs too.
+// Dates are 'YYYY-MM-DD' strings, the registration month is 'YYYY-MM'.
+
+// Vehicle types. `prefix` is the first part of the New ID the vehicle list
+// uses ("Type, Year, last 4 of VIN": V174660 = Van, 2017, VIN ...4660).
+export const TYPES = [
+  { id: 'truck', label: 'Truck (Single Cab)', plural: 'Trucks', prefix: 'T', color: '#0070C0' },
+  { id: 'trailer', label: 'Trailer', plural: 'Trailers', prefix: 'TL', color: '#17375E' },
+  { id: 'box', label: 'Box Truck', plural: 'Box Trucks', prefix: 'BT', color: '#C55A11' },
+  { id: 'van', label: 'Van', plural: 'Vans', prefix: 'V', color: '#2E7D32' },
+  { id: 'car', label: 'Car / SUV', plural: 'Cars & SUVs', prefix: 'C', color: '#7030A0' }
+];
+export const typeById = (id) => TYPES.find((t) => t.id === id) || TYPES[TYPES.length - 1];
+
+export const STATUSES = ['Active', 'In Shop', 'Out of Service'];
+
+export const SERVICE_CATEGORIES = [
+  'Oil Change / PM', 'Tires', 'Brakes', 'DOT Inspection', 'Repair',
+  'Registration / Tag', 'Body / Decal', 'Samsara', 'Other'
+];
+
+export const DEFAULT_LOCATIONS = [
+  { id: 'hot-springs', name: 'Hot Springs' },
+  { id: 'morrilton', name: 'Morrilton' }
+];
+
+// The vehicle fields, in the order the detail page, the form and the Excel
+// export show them. `kind` picks the input and the Excel number format.
+export const FIELDS = [
+  { key: 'unitId', label: 'New ID', hint: 'Type, Year, last 4 of VIN (e.g. V174660)' },
+  { key: 'oldId', label: 'ID #' },
+  { key: 'type', label: 'Type', kind: 'type' },
+  { key: 'year', label: 'Year', kind: 'number' },
+  { key: 'makeModel', label: 'Make & Model' },
+  { key: 'vin', label: 'VIN (Serial)', kind: 'vin' },
+  { key: 'tag', label: 'Tag' },
+  { key: 'regExp', label: 'Registration Exp.', kind: 'month' },
+  { key: 'driver', label: 'Driver / Route' },
+  { key: 'decal', label: 'Decal / Color' },
+  { key: 'decalCompleted', label: 'Decal Completed' },
+  { key: 'mileage', label: 'Mileage', kind: 'miles' },
+  { key: 'mileageUpdated', label: 'Mileage Updated', kind: 'date' },
+  { key: 'status', label: 'Status', kind: 'status' },
+  { key: 'location', label: 'Location', kind: 'location' },
+  { key: 'samsara', label: 'Samsara', kind: 'select', options: ['', 'Yes', 'No', 'Needs Repair'] },
+  { key: 'inspectionDue', label: 'DOT Inspection Due', kind: 'date' },
+  { key: 'nextServiceDate', label: 'Next Service Date', kind: 'date' },
+  { key: 'nextServiceMiles', label: 'Next Service Mileage', kind: 'miles' },
+  { key: 'notes', label: 'Notes', kind: 'textarea' }
+];
+
+// ---------------------------------------------------------------- basics
+
+export function uid() {
+  if (typeof crypto !== 'undefined' && crypto.randomUUID) return crypto.randomUUID();
+  return 'id-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 10);
+}
+export const nowIso = () => new Date().toISOString();
+
+const pad = (n) => String(n).padStart(2, '0');
+// Local calendar date as YYYY-MM-DD (not UTC: a receipt taken at 8 PM is today).
+export const isoDate = (d = new Date()) => d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate());
+
+export function slug(s) {
+  return String(s || '').toLowerCase().trim().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'location';
+}
+
+export const normVin = (s) => String(s || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+
+const MONTHS = ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec'];
+const MONTH_NAMES = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+
+export function fmtDate(iso) {
+  if (!iso) return '';
+  const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(iso);
+  return m ? Number(m[2]) + '/' + Number(m[3]) + '/' + m[1] : String(iso);
+}
+export function fmtMonth(ym) {
+  const m = /^(\d{4})-(\d{2})/.exec(ym || '');
+  return m ? MONTH_NAMES[Number(m[2]) - 1] + '-' + m[1].slice(2) : String(ym || '');
+}
+export function fmtMiles(n) {
+  return n === null || n === undefined || n === '' || isNaN(n) ? '' : Math.round(Number(n)).toLocaleString('en-US');
+}
+export function fmtMoney(n) {
+  return n === null || n === undefined || n === '' || isNaN(n) ? '' : '$' + Number(n).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+}
+
+function addMonths(ym, k) {
+  const [y, m] = ym.split('-').map(Number);
+  const t = y * 12 + (m - 1) + k;
+  return Math.floor(t / 12) + '-' + pad((t % 12) + 1);
+}
+function addDays(iso, k) {
+  const [y, m, d] = iso.split('-').map(Number);
+  return isoDate(new Date(y, m - 1, d + k));
+}
+
+// ------------------------------------------------------ loose value parsing
+// For the Excel import: the vehicle list has real dates, "6/18/25" text,
+// "Jul-25" / "26-Mar" months and "77,946" mileage.
+
+const twoDigitYear = (y) => (y < 100 ? 2000 + y : y);
+
+// A Date read by ExcelJS is midnight UTC of the Excel date.
+const fromExcelDate = (d) => d.getUTCFullYear() + '-' + pad(d.getUTCMonth() + 1) + '-' + pad(d.getUTCDate());
+
+export function parseDateLoose(v) {
+  if (v === null || v === undefined || v === '') return '';
+  if (v instanceof Date) return isNaN(v) ? '' : fromExcelDate(v);
+  if (typeof v === 'number') {   // an Excel serial date
+    if (v < 20000 || v > 80000) return '';
+    return fromExcelDate(new Date(Date.UTC(1899, 11, 30) + v * 86400000));
+  }
+  const s = String(v).trim();
+  let m = /^(\d{4})-(\d{1,2})-(\d{1,2})/.exec(s);
+  if (m) return m[1] + '-' + pad(m[2]) + '-' + pad(m[3]);
+  m = /^(\d{1,2})[/.-](\d{1,2})[/.-](\d{2,4})$/.exec(s);
+  if (m) return twoDigitYear(Number(m[3])) + '-' + pad(m[1]) + '-' + pad(m[2]);
+  return '';
+}
+
+export function parseMonthLoose(v) {
+  if (v === null || v === undefined || v === '') return '';
+  if (v instanceof Date || typeof v === 'number') return parseDateLoose(v).slice(0, 7);
+  const s = String(v).trim().toLowerCase();
+  let m = /^([a-z]{3})[a-z]*[\s.-]*'?(\d{2}|\d{4})$/.exec(s);           // Jul-25, July 2025
+  if (m && MONTHS.includes(m[1])) return twoDigitYear(Number(m[2])) + '-' + pad(MONTHS.indexOf(m[1]) + 1);
+  m = /^(\d{2}|\d{4})[\s.-]*([a-z]{3})[a-z]*$/.exec(s);                 // 26-Mar
+  if (m && MONTHS.includes(m[2])) return twoDigitYear(Number(m[1])) + '-' + pad(MONTHS.indexOf(m[2]) + 1);
+  m = /^(\d{1,2})[/.-](\d{2}|\d{4})$/.exec(s);                          // 7/2025
+  if (m && Number(m[1]) >= 1 && Number(m[1]) <= 12) return twoDigitYear(Number(m[2])) + '-' + pad(m[1]);
+  m = /^(\d{4})-(\d{1,2})$/.exec(s);
+  if (m) return m[1] + '-' + pad(m[2]);
+  const d = parseDateLoose(s);
+  return d ? d.slice(0, 7) : '';
+}
+
+export function parseNumberLoose(v) {
+  if (v === null || v === undefined || v === '') return null;
+  if (typeof v === 'number') return isFinite(v) ? v : null;
+  const s = String(v).replace(/[$,\s]/g, '');
+  if (!/^-?\d+(\.\d+)?$/.test(s)) return null;
+  return Number(s);
+}
+
+// --------------------------------------------------------------- vehicles
+
+// Type from the New ID prefix (TL / BT / T / V / C), then the make & model,
+// then the section of the sheet the row sits in.
+export function inferType({ unitId, makeModel, section, explicit } = {}) {
+  const ex = String(explicit || '').toLowerCase().trim();
+  if (ex) {
+    const hit = TYPES.find((t) => t.id === ex || t.label.toLowerCase() === ex || t.plural.toLowerCase() === ex);
+    if (hit) return hit.id;
+    if (/trailer/.test(ex)) return 'trailer';
+    if (/box/.test(ex)) return 'box';
+    if (/van/.test(ex)) return 'van';
+    if (/truck|tractor/.test(ex)) return 'truck';
+    if (/car|suv/.test(ex)) return 'car';
+  }
+  const mm = String(makeModel || '').toLowerCase();
+  const id = String(unitId || '').toUpperCase().replace(/^NEW\s+/, '').trim();
+  if (/^TL\d/.test(id)) return 'trailer';
+  if (/^BT\d/.test(id)) return 'box';
+  if (/^T\d/.test(id)) return /\bbox\b/.test(mm) ? 'box' : 'truck';
+  if (/^V\d/.test(id)) return 'van';
+  if (/^C\d/.test(id)) return 'car';
+  if (/trailer|great dane|hackney|wabash|utility/.test(mm)) return 'trailer';
+  if (/\bbox\b/.test(mm)) return 'box';
+  if (/\bvan\b|transit|e-?250|e-?350|sprinter|promaster/.test(mm)) return 'van';
+  const sec = String(section || '').toLowerCase();
+  if (/trailer/.test(sec)) return 'trailer';
+  if (/box/.test(sec)) return 'box';
+  if (/tractor|truck/.test(sec)) return 'truck';
+  if (/peterbilt|peterbuilt|freightliner|international|sterling|kenworth|mack|hino|isuzu|volvo/.test(mm)) return 'truck';
+  return 'car';
+}
+
+// New ID the way the vehicle list builds it: prefix + 2-digit year + last 4 of VIN.
+export function suggestUnitId(type, year, vin) {
+  const v = normVin(vin);
+  const y = String(year || '').trim();
+  if (v.length < 4 || !/^\d{2,4}$/.test(y)) return '';
+  return typeById(type).prefix + y.slice(-2) + v.slice(-4);
+}
+
+export function displayName(v) {
+  return v.unitId || v.oldId || (v.year ? v.year + ' ' : '') + (v.makeModel || 'Vehicle');
+}
+
+export function compareUnit(a, b) {
+  return String(a.unitId || a.oldId || '').localeCompare(String(b.unitId || b.oldId || ''), 'en', { numeric: true });
+}
+
+// Reminders for one vehicle on a given day: registration month, DOT
+// inspection and service due dates, and service mileage.
+// level 'bad' = past due, 'warn' = due within 30 days / 1,000 miles.
+export function vehicleAlerts(v, today = new Date()) {
+  const out = [];
+  const t = isoDate(today);
+  const soon = addDays(t, 30);
+  if (v.regExp) {
+    const cur = t.slice(0, 7);
+    if (v.regExp < cur) out.push({ level: 'bad', text: 'Registration expired ' + fmtMonth(v.regExp) });
+    else if (v.regExp <= addMonths(cur, 1)) out.push({ level: 'warn', text: 'Registration due ' + fmtMonth(v.regExp) });
+  }
+  const due = (date, what) => {
+    if (!date) return;
+    if (date < t) out.push({ level: 'bad', text: what + ' overdue (' + fmtDate(date) + ')' });
+    else if (date <= soon) out.push({ level: 'warn', text: what + ' due ' + fmtDate(date) });
+  };
+  due(v.inspectionDue, 'DOT inspection');
+  due(v.nextServiceDate, 'Service');
+  const miles = Number(v.mileage), next = Number(v.nextServiceMiles);
+  if (v.nextServiceMiles && v.mileage && isFinite(miles) && isFinite(next)) {
+    if (miles >= next) out.push({ level: 'bad', text: 'Service due at ' + fmtMiles(next) + ' mi' });
+    else if (next - miles <= 1000) out.push({ level: 'warn', text: 'Service due in ' + fmtMiles(next - miles) + ' mi' });
+  }
+  return out;
+}
+
+// --------------------------------------------------------------- syncing
+
+export const COLLECTIONS = ['vehicles', 'services', 'moves', 'photos'];
+
+const newer = (a, b) => String(a && a.updatedAt || '') > String(b && b.updatedAt || '');
+
+// Per id, the copy changed last wins (a tie keeps the first list's copy).
+export function mergeById(a = [], b = []) {
+  const m = new Map();
+  for (const r of a || []) if (r && r.id) m.set(r.id, r);
+  for (const r of b || []) {
+    if (!r || !r.id) continue;
+    const cur = m.get(r.id);
+    if (!cur || newer(r, cur)) m.set(r.id, r);
+  }
+  return [...m.values()];
+}
+
+export function mergeData(local, remote) {
+  const out = { schema: 1 };
+  for (const c of COLLECTIONS) out[c] = mergeById(local && local[c], remote && remote[c]);
+  const lm = local && local.meta, rm = remote && remote.meta;
+  out.meta = !rm ? lm || null : !lm ? rm : newer(rm, lm) ? rm : lm;
+  return out;
+}
+
+// A short fingerprint of a data set: equal when every record has the same
+// updatedAt, so a sync only re-uploads fleet-data.json when something changed.
+export function signature(data) {
+  if (!data) return '';
+  const parts = [];
+  for (const c of COLLECTIONS) {
+    const rows = (data[c] || []).map((r) => r.id + '@' + (r.updatedAt || '')).sort();
+    parts.push(c + ':' + rows.join(','));
+  }
+  parts.push('meta:' + (data.meta ? data.meta.updatedAt || '' : ''));
+  return parts.join('|');
+}
+
+// ------------------------------------------------------------ Excel import
+// Reads the ABS vehicle list layout (one sheet per location, a heading row
+// with "New ID", "YEAR", "MAKE & MODEL", "SERIAL", "TAG", ... and section rows
+// "VEHICLES" / "Tractors" / "TRAILERS") and this app's own export (a Location
+// column). Rows for the same VIN on several sheets are combined.
+
+const HEADER_RULES = [
+  ['location', /location$/],
+  ['decalCompleted', /decal\s*completed/],
+  ['mileageUpdated', /mileage\s*(updated|date)|odometer\s*date/],
+  ['nextServiceMiles', /next\s*service\s*(mil|odo)/],
+  ['nextServiceDate', /next\s*service/],
+  ['lastService', /^last\s*service|service\s*cost|^photos$|^receipts?$/],   // export-only columns, ignored
+  ['inspectionDue', /inspection/],
+  ['samsaraRepair', /samsara.*(repair|relocat)/],
+  ['samsara', /samsara/],
+  ['unitId', /^new\s*id|^unit(\s*(id|#|no\.?))?$|^vehicle\s*id/],
+  ['oldId', /^(old\s*)?id\s*\\?#?$/],
+  ['year', /^year$/],
+  ['makeModel', /make|model/],
+  ['vin', /serial|\bvin\b/],
+  ['tag', /^tag|plate/],
+  ['driver', /driver|route/],
+  ['decal', /decal|colou?r/],
+  ['mileage', /mileage|odometer|^miles$/],
+  ['regExp', /registration/],
+  ['status', /^status$/],
+  ['type', /^type$/],
+  ['notes', /^notes?/]
+];
+
+const normHeader = (s) => String(s === null || s === undefined ? '' : s).toLowerCase().replace(/\s+/g, ' ').replace(/[:\s]+$/, '').trim();
+
+export function mapHeaderRow(row) {
+  const map = {};
+  (row || []).forEach((cell, i) => {
+    const h = normHeader(cell);
+    if (!h) return;
+    for (const [key, re] of HEADER_RULES) {
+      if (re.test(h)) { if (!(key in map)) map[key] = i; break; }
+    }
+  });
+  return map;
+}
+
+// A vehicle heading row: has the VIN, or New ID + Year + Make & Model (so the
+// export's Service Records / Moves sheets are not read as vehicles).
+const isHeaderMap = (m) => Object.keys(m).length >= 3 && ('vin' in m || ('unitId' in m && 'year' in m && 'makeModel' in m));
+const text = (v) => (v === null || v === undefined ? '' : v instanceof Date ? parseDateLoose(v) : String(v)).trim();
+
+function sectionOf(row) {
+  const cells = (row || []).map(text).filter(Boolean);
+  if (cells.length !== 1) return null;
+  return /^(vehicles|tractors?|trucks?|trailers?|box\s*trucks?|vans?|cars?)$/i.test(cells[0]) ? cells[0] : null;
+}
+
+function statusFrom(notes, explicit) {
+  const ex = String(explicit || '').toLowerCase();
+  const hit = STATUSES.find((s) => s.toLowerCase() === ex);
+  if (hit) return hit;
+  const n = String(notes || '').toLowerCase();
+  if (/\b(in|at)\s+(the\s+)?shop\b|being repaired/.test(n)) return 'In Shop';
+  if (/out of service|\boos\b/.test(n)) return 'Out of Service';
+  return '';
+}
+
+// sheets: [{ name, rows: [[cell, ...], ...] }] -> { rows: [partial vehicle + _location], skipped }
+export function parseWorkbookRows(sheets) {
+  const found = [];
+  for (const sheet of sheets || []) {
+    const genericName = /^sheet\s*\d*$/i.test(sheet.name || '');
+    let map = null, section = '';
+    for (const row of sheet.rows || []) {
+      const m = mapHeaderRow(row);
+      if (isHeaderMap(m)) { map = m; section = ''; continue; }
+      const sec = sectionOf(row);
+      if (sec) { section = sec; continue; }
+      if (!map) continue;
+      const get = (k) => (k in map ? row[map[k]] : undefined);
+      const unitId = text(get('unitId')).replace(/^new\s+/i, '').toUpperCase();
+      const vin = normVin(get('vin'));
+      if (!(vin.length >= 6 || /^[A-Z]{1,2}\d{4,}$/.test(unitId))) continue;
+      const notes = text(get('notes'));
+      const rec = {
+        unitId,
+        oldId: text(get('oldId')),
+        year: parseNumberLoose(get('year')),
+        makeModel: text(get('makeModel')).replace(/\s+/g, ' '),
+        vin,
+        tag: text(get('tag')),
+        driver: text(get('driver')),
+        decal: text(get('decal')),
+        decalCompleted: text(get('decalCompleted')),
+        mileage: parseNumberLoose(get('mileage')),
+        mileageUpdated: parseDateLoose(get('mileageUpdated')),
+        regExp: parseMonthLoose(get('regExp')),
+        inspectionDue: parseDateLoose(get('inspectionDue')),
+        nextServiceDate: parseDateLoose(get('nextServiceDate')),
+        nextServiceMiles: parseNumberLoose(get('nextServiceMiles')),
+        notes,
+        status: statusFrom(notes, get('status'))
+      };
+      const sam = text(get('samsara')).toLowerCase();
+      const samFix = text(get('samsaraRepair')).toLowerCase();
+      rec.samsara = sam.startsWith('y') ? (samFix.startsWith('y') ? 'Needs Repair' : 'Yes') : sam.startsWith('n') ? 'No' : '';
+      rec.type = inferType({ unitId, makeModel: rec.makeModel, section, explicit: text(get('type')) });
+      const loc = text(get('location'));
+      rec._location = loc || (genericName ? '' : String(sheet.name || '').trim());
+      if (rec.year !== null && (rec.year < 1950 || rec.year > 2100)) rec.year = null;
+      found.push(rec);
+    }
+  }
+  // Combine rows for the same vehicle (VIN, else New ID): first non-empty value wins.
+  const byVin = new Map(), byId = new Map();
+  const out = [];
+  for (const r of found) {
+    const sameId = r.unitId && byId.get(r.unitId);
+    const cur = (r.vin && byVin.get(r.vin)) || (sameId && !(r.vin && sameId.vin && sameId.vin !== r.vin) ? sameId : null);
+    if (!cur) {
+      if (r.vin) byVin.set(r.vin, r);
+      if (r.unitId) byId.set(r.unitId, r);
+      out.push(r);
+      continue;
+    }
+    for (const [k, v] of Object.entries(r)) {
+      if ((cur[k] === '' || cur[k] === null || cur[k] === undefined) && v !== '' && v !== null && v !== undefined) cur[k] = v;
+    }
+    if (cur.vin && !byVin.has(cur.vin)) byVin.set(cur.vin, cur);
+    if (cur.unitId && !byId.has(cur.unitId)) byId.set(cur.unitId, cur);
+  }
+  return out;
+}
+
+const IMPORT_KEYS = FIELDS.map((f) => f.key).filter((k) => k !== 'location');
+const blank = (v) => v === '' || v === null || v === undefined;
+
+// What importing `rows` into the current data changes. Matches existing
+// vehicles by VIN, then New ID; fills/updates the fields the sheet has (an
+// empty cell never clears a value); a different location records a move.
+export function planImport({ vehicles = [], locations = [] }, rows, now = nowIso()) {
+  const live = vehicles.filter((v) => !v.deleted);
+  const locs = locations.map((l) => ({ ...l }));
+  const addedLocations = [];
+  const locId = (name) => {
+    if (!name) return null;
+    const n = name.trim().toLowerCase();
+    let l = locs.find((x) => x.name.toLowerCase() === n || x.id === slug(name));
+    if (!l) { l = { id: slug(name), name: name.trim() }; locs.push(l); addedLocations.push(l.name); }
+    return l.id;
+  };
+  const changed = [], moves = [];
+  let added = 0, updated = 0, unchanged = 0, noLocation = 0;
+  for (const r of rows) {
+    const target = (r.vin && live.find((v) => normVin(v.vin) === r.vin)) || (r.unitId && live.find((v) => String(v.unitId || '').toUpperCase() === r.unitId));
+    const loc = locId(r._location);
+    if (!target) {
+      const v = { id: uid(), createdAt: now, updatedAt: now, status: 'Active' };
+      for (const k of IMPORT_KEYS) if (!blank(r[k])) v[k] = r[k];
+      if (!v.unitId) v.unitId = suggestUnitId(v.type, v.year, v.vin);
+      v.location = loc || (locs[0] && locs[0].id);
+      if (!loc) noLocation++;
+      changed.push(v); added++;
+      continue;
+    }
+    const v = { ...target };
+    let diff = false;
+    for (const k of IMPORT_KEYS) {
+      if (blank(r[k]) || String(r[k]) === String(v[k] ?? '')) continue;
+      v[k] = r[k]; diff = true;
+    }
+    if (loc && loc !== v.location) {
+      moves.push({ id: uid(), vehicleId: v.id, from: v.location || '', to: loc, at: now, note: 'Excel import', updatedAt: now });
+      v.location = loc; diff = true;
+    }
+    if (diff) { v.updatedAt = now; changed.push(v); updated++; } else unchanged++;
+  }
+  return { vehicles: changed, moves, locations: locs, addedLocations, summary: { added, updated, unchanged, noLocation } };
+}

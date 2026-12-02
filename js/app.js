@@ -1,0 +1,1025 @@
+// ABS Fleet: the screens. Board of locations with draggable vehicles, the
+// vehicle page (details, service records, photos, history), settings,
+// Excel export / import and the Google Drive sync button.
+import * as store from './store.js';
+import * as drive from './drive.js';
+import * as sync from './sync.js';
+import * as excel from './excel.js';
+import {
+  TYPES, typeById, STATUSES, SERVICE_CATEGORIES, FIELDS, uid, nowIso, isoDate,
+  fmtDate, fmtMonth, fmtMiles, fmtMoney, suggestUnitId, displayName, vehicleAlerts,
+  parseNumberLoose, planImport, normVin, slug
+} from './model.js';
+import { vehicleSvg, icon } from './icons.js';
+
+const APP_VERSION = '1.0.0';
+const $ = (sel, root = document) => root.querySelector(sel);
+const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const FIELD = Object.fromEntries(FIELDS.map((f) => [f.key, f]));
+const GROUPS = [
+  { title: 'Vehicle', keys: ['type', 'unitId', 'oldId', 'year', 'makeModel', 'vin', 'tag', 'regExp'] },
+  { title: 'Assignment', keys: ['location', 'status', 'driver', 'decal', 'decalCompleted', 'samsara'] },
+  { title: 'Mileage & Service', keys: ['mileage', 'mileageUpdated', 'inspectionDue', 'nextServiceDate', 'nextServiceMiles'] }
+];
+
+const filter = { q: '', type: 'all', shop: false, attention: false };
+let sheet = null;          // what the big dialog shows: { kind, ... }
+let deferredInstall = null;
+
+// ------------------------------------------------------------ settings
+
+const LS = {
+  get(k, d) { try { const v = localStorage.getItem('absFleet.' + k); return v === null ? d : JSON.parse(v); } catch (e) { return d; } },
+  set(k, v) { try { localStorage.setItem('absFleet.' + k, JSON.stringify(v)); } catch (e) { /* blocked */ } }
+};
+const clientId = () => LS.get('clientId', '') || (window.ABS_FLEET_CONFIG && window.ABS_FLEET_CONFIG.googleClientId) || '';
+
+// ------------------------------------------------------------ small UI
+
+let toastTimer = null;
+function toast(msg, { action, onAction, timeout = 4500, error = false } = {}) {
+  const t = $('#toast');
+  t.className = 'toast show' + (error ? ' error' : '');
+  t.innerHTML = '<span>' + esc(msg) + '</span>' + (action ? '<button type="button">' + esc(action) + '</button>' : '');
+  if (action) $('button', t).onclick = () => { t.className = 'toast'; onAction && onAction(); };
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { t.className = 'toast'; }, timeout);
+}
+
+function confirmBox({ title, text = '', ok = 'OK', danger = false }) {
+  const d = $('#confirmDlg');
+  d.innerHTML = '<form method="dialog" class="confirm-inner"><h3>' + esc(title) + '</h3>' + (text ? '<p>' + esc(text) + '</p>' : '') +
+    '<div class="row-end"><button value="cancel" class="btn ghost">Cancel</button><button value="ok" class="btn ' + (danger ? 'danger' : 'primary') + '">' + esc(ok) + '</button></div></form>';
+  d.showModal();
+  return new Promise((resolve) => { d.onclose = () => resolve(d.returnValue === 'ok'); });
+}
+
+function relTime(iso) {
+  if (!iso) return '';
+  const s = (Date.now() - new Date(iso).getTime()) / 1000;
+  if (s < 60) return 'just now';
+  if (s < 3600) return Math.floor(s / 60) + ' min ago';
+  if (s < 86400) return Math.floor(s / 3600) + ' h ago';
+  return fmtDate(isoDate(new Date(iso)));
+}
+const fmtDateTime = (iso) => { const d = new Date(iso); return isNaN(d) ? '' : fmtDate(isoDate(d)) + ' ' + d.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' }); };
+
+function downloadFile(blob, name) {
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = name;
+  document.body.appendChild(a);
+  a.click();
+  setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 4000);
+}
+
+function pickFiles(input) {
+  return new Promise((resolve) => {
+    input.value = '';
+    input.onchange = () => resolve([...input.files]);
+    input.click();
+  });
+}
+
+// ------------------------------------------------------------ photos
+
+const urlCache = new Map();
+
+function loadBitmap(blob) {
+  if (window.createImageBitmap) {
+    return createImageBitmap(blob, { imageOrientation: 'from-image' }).catch(() => loadImg(blob));
+  }
+  return loadImg(blob);
+}
+function loadImg(blob) {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.onload = () => resolve(img);
+    img.onerror = () => reject(new Error('Could not read that picture'));
+    img.src = URL.createObjectURL(blob);
+  });
+}
+function resize(src, max, quality) {
+  const w = src.width, h = src.height;
+  const k = Math.min(1, max / Math.max(w, h));
+  const c = document.createElement('canvas');
+  c.width = Math.max(1, Math.round(w * k));
+  c.height = Math.max(1, Math.round(h * k));
+  c.getContext('2d').drawImage(src, 0, 0, c.width, c.height);
+  return new Promise((resolve) => c.toBlob(resolve, 'image/jpeg', quality));
+}
+// Phone pictures are shrunk to 1600 px (about 250 KB) before saving.
+async function processImage(file) {
+  const bmp = await loadBitmap(file);
+  return { full: await resize(bmp, 1600, 0.82), thumb: await resize(bmp, 360, 0.72) };
+}
+
+async function photoUrl(p, size = 'thumb') {
+  const key = p.id + ':' + size;
+  if (urlCache.has(key)) return urlCache.get(key);
+  let b = await store.getBlob(p.id);
+  if ((!b || !b[size]) && p.driveId && drive.tokenValid()) {
+    const full = await drive.downloadBlob(p.driveId);
+    const thumb = await resize(await loadBitmap(full), 360, 0.72);
+    b = { full, thumb };
+    await store.putBlob(p.id, b);
+  }
+  if (!b || !b[size]) return null;
+  const u = URL.createObjectURL(b[size]);
+  urlCache.set(key, u);
+  return u;
+}
+
+function hydratePhotos(root) {
+  for (const img of $$('img[data-photo]', root)) {
+    const p = store.byId('photos', img.dataset.photo);
+    if (!p) continue;
+    photoUrl(p, img.dataset.size || 'thumb').then((u) => {
+      if (u) img.src = u;
+      else img.closest('.thumb')?.classList.add('missing');
+    }).catch(() => img.closest('.thumb')?.classList.add('missing'));
+  }
+}
+
+async function addPhotos(files, { vehicleId, kind = 'vehicle', serviceId = null }) {
+  const out = [];
+  for (const f of files) {
+    try {
+      const b = await processImage(f);
+      const p = { id: uid(), vehicleId, serviceId, kind, caption: '', takenAt: nowIso() };
+      await store.putBlob(p.id, b);
+      out.push(await store.save('photos', p));
+    } catch (e) {
+      toast(e.message || 'Could not add that picture', { error: true });
+    }
+  }
+  return out;
+}
+
+function thumbHtml(p, { removable = false } = {}) {
+  return '<button type="button" class="thumb" data-act="photo" data-id="' + p.id + '">' +
+    '<img data-photo="' + p.id + '" alt="' + esc(p.caption || (p.kind === 'receipt' ? 'Receipt' : 'Vehicle photo')) + '">' +
+    (p.driveId ? '' : '<span class="thumb-flag" title="Not in Google Drive yet">' + icon('upload') + '</span>') +
+    (removable ? '<span class="thumb-x" data-act="unreceipt" data-id="' + p.id + '" title="Remove">' + icon('close') + '</span>' : '') +
+    '</button>';
+}
+
+// ------------------------------------------------------------ board
+
+function matches(v) {
+  if (filter.type !== 'all' && v.type !== filter.type) return false;
+  if (filter.shop && v.status !== 'In Shop' && v.status !== 'Out of Service') return false;
+  if (filter.attention && !vehicleAlerts(v).length) return false;
+  const q = filter.q.trim().toLowerCase();
+  if (!q) return true;
+  return [v.unitId, v.oldId, v.vin, v.tag, v.driver, v.makeModel, v.year, v.decal, v.notes].some((x) => String(x ?? '').toLowerCase().includes(q));
+}
+
+function tileHtml(v) {
+  const t = typeById(v.type);
+  const alerts = vehicleAlerts(v);
+  const worst = alerts.some((a) => a.level === 'bad') ? 'bad' : alerts.length ? 'warn' : '';
+  const status = v.status && v.status !== 'Active' ? '<span class="badge ' + (v.status === 'In Shop' ? 'shop' : 'oos') + '">' + esc(v.status) + '</span>' : '';
+  const meta = [v.driver, v.tag].filter(Boolean).map(esc).join(' · ');
+  return '<button type="button" class="tile" data-id="' + v.id + '" style="--tc:' + t.color + '" aria-label="' + esc(displayName(v)) + ', ' + esc(t.label) + '">' +
+    '<span class="tile-art">' + vehicleSvg(v.type) + '</span>' +
+    '<span class="tile-id">' + esc(displayName(v)) + '</span>' +
+    '<span class="tile-sub">' + esc([v.year, v.makeModel].filter(Boolean).join(' ') || t.label) + '</span>' +
+    (meta ? '<span class="tile-meta">' + meta + '</span>' : '') +
+    status +
+    (worst ? '<span class="alert-dot ' + worst + '" title="' + esc(alerts.map((a) => a.text).join('\n')) + '">!</span>' : '') +
+    '</button>';
+}
+
+function lotHtml(loc, list, all) {
+  const groups = TYPES.map((t) => ({ t, items: list.filter((v) => v.type === t.id) })).filter((g) => g.items.length);
+  const mix = TYPES.map((t) => { const n = all.filter((v) => v.type === t.id).length; return n ? n + ' ' + (n === 1 ? t.label.replace(/ \(.*\)/, '') : t.plural) : ''; }).filter(Boolean).join(' · ');
+  const body = groups.length
+    ? groups.map((g) => '<div class="group"><h3>' + esc(g.t.plural) + ' <span>' + g.items.length + '</span></h3><div class="tiles">' + g.items.map(tileHtml).join('') + '</div></div>').join('')
+    : '<div class="lot-empty">' + (all.length ? 'No vehicles match the filter.' : (loc.id ? 'Drag a vehicle here, or add one.' : '')) + '</div>';
+  return '<section class="lot" ' + (loc.id ? 'data-drop="' + esc(loc.id) + '"' : '') + ' aria-label="' + esc(loc.name) + '">' +
+    '<header class="lot-head"><div class="lot-title"><h2>' + esc(loc.name) + '</h2><span class="count">' + all.length + '</span></div>' +
+    (loc.id ? '<button type="button" class="btn small ghost" data-act="add-here" data-loc="' + esc(loc.id) + '">' + icon('plus') + 'Add</button>' : '') +
+    '<div class="lot-mix">' + esc(mix || 'No vehicles yet') + '</div></header>' +
+    '<div class="lot-body">' + body + '</div></section>';
+}
+
+function renderBoard() {
+  const vehicles = store.live('vehicles');
+  // Type chips with counts.
+  $('#typeChips').innerHTML = [{ id: 'all', plural: 'All' }].concat(TYPES).map((t) => {
+    const n = t.id === 'all' ? vehicles.length : vehicles.filter((v) => v.type === t.id).length;
+    return '<button type="button" class="chip' + (filter.type === t.id ? ' on' : '') + '" data-type="' + t.id + '">' +
+      (t.id === 'all' ? '' : '<span class="chip-dot" style="background:' + t.color + '"></span>') + esc(t.plural) + ' <b>' + n + '</b></button>';
+  }).join('');
+  const shopN = vehicles.filter((v) => v.status === 'In Shop' || v.status === 'Out of Service').length;
+  const attnN = vehicles.filter((v) => vehicleAlerts(v).length).length;
+  $('#toggleChips').innerHTML =
+    '<button type="button" class="chip warn' + (filter.shop ? ' on' : '') + '" data-toggle="shop">' + icon('wrench') + 'In Shop <b>' + shopN + '</b></button>' +
+    '<button type="button" class="chip bad' + (filter.attention ? ' on' : '') + '" data-toggle="attention">' + icon('alert') + 'Reminders <b>' + attnN + '</b></button>';
+
+  const locs = store.locations();
+  const known = new Set(locs.map((l) => l.id));
+  const lots = locs.map((l) => {
+    const all = vehicles.filter((v) => v.location === l.id);
+    return lotHtml(l, all.filter(matches).sort(cmp), all);
+  });
+  const orphans = vehicles.filter((v) => !known.has(v.location));
+  if (orphans.length) lots.push(lotHtml({ id: '', name: 'Unassigned' }, orphans.filter(matches).sort(cmp), orphans));
+  $('#board').innerHTML = lots.join('');
+  $('#board').classList.toggle('empty-fleet', !vehicles.length);
+  $('#emptyFleet').hidden = !!vehicles.length;
+}
+const cmp = (a, b) => String(a.unitId || a.oldId || '').localeCompare(String(b.unitId || b.oldId || ''), 'en', { numeric: true });
+
+async function moveVehicle(id, to, note = 'Moved on the board') {
+  const v = store.byId('vehicles', id);
+  if (!v || v.location === to) return;
+  const from = v.location;
+  await store.save('vehicles', { ...v, location: to });
+  const mv = await store.save('moves', { id: uid(), vehicleId: id, from, to, at: nowIso(), note });
+  renderBoard();
+  if (sheet && sheet.kind === 'vehicle') renderSheet();
+  const tile = $('.tile[data-id="' + id + '"]');
+  if (tile) { tile.classList.add('landed'); tile.scrollIntoView({ block: 'nearest', behavior: 'smooth' }); }
+  toast(displayName(v) + ' moved to ' + store.locationName(to), {
+    action: 'Undo',
+    onAction: async () => {
+      await store.save('vehicles', { ...store.byId('vehicles', id), location: from });
+      await store.save('moves', { ...store.byId('moves', mv.id), deleted: true });
+      renderBoard();
+      if (sheet && sheet.kind === 'vehicle') renderSheet();
+    }
+  });
+}
+
+// Drag a tile to another lot (mouse: press and move; touch: press and hold,
+// then drag). While dragging, a bar at the bottom lists every location as a
+// drop target, so on a phone there is no need to scroll to the other lot.
+function setupDrag() {
+  const board = $('#board');
+  const dock = $('#dropDock');
+  let d = null;
+  let suppressClick = false;
+
+  function begin() {
+    if (!d || d.active) return;
+    const v = store.byId('vehicles', d.id);
+    if (!v) { d = null; return; }
+    clearTimeout(d.timer);
+    d.active = true;
+    const r = d.tile.getBoundingClientRect();
+    d.ox = d.x0 - r.left; d.oy = d.y0 - r.top;
+    // Under a finger, float the tile above it so the finger doesn't hide it.
+    if (d.touch) { d.ox = r.width / 2; d.oy = r.height + 16; }
+    d.ghost = d.tile.cloneNode(true);
+    d.ghost.classList.add('ghost');
+    d.ghost.style.width = r.width + 'px';
+    document.body.appendChild(d.ghost);
+    d.tile.classList.add('lifted');
+    document.body.classList.add('dragging');
+    dock.innerHTML = '<div class="dock-label">Move ' + esc(displayName(v)) + ' to</div><div class="dock-targets">' +
+      store.locations().map((l) => '<div class="dock-target' + (l.id === v.location ? ' here' : '') + '" data-drop="' + esc(l.id) + '">' + esc(l.name) + (l.id === v.location ? '<small>current</small>' : '') + '</div>').join('') + '</div>';
+    dock.hidden = false;
+    if (navigator.vibrate) navigator.vibrate(12);
+    place();
+    autoScroll();
+  }
+  function place() {
+    d.ghost.style.transform = 'translate(' + (d.x - d.ox) + 'px,' + (d.y - d.oy) + 'px) rotate(-2deg)';
+    const el = document.elementFromPoint(d.x, d.y);
+    const target = el && el.closest('[data-drop]');
+    if (target !== d.target) {
+      if (d.target) d.target.classList.remove('over');
+      d.target = target;
+      if (target) target.classList.add('over');
+    }
+  }
+  function autoScroll() {
+    if (!d || !d.active) return;
+    const dockTop = dock.getBoundingClientRect().top;
+    if (d.y < 80) window.scrollBy(0, -14);
+    else if (d.y > dockTop - 60 && d.y < dockTop) window.scrollBy(0, 14);
+    requestAnimationFrame(autoScroll);
+  }
+  function finish(drop) {
+    const sess = d;
+    d = null;
+    if (!sess) return;
+    clearTimeout(sess.timer);
+    if (!sess.active) return;
+    suppressClick = true;
+    setTimeout(() => { suppressClick = false; }, 80);
+    sess.ghost.remove();
+    sess.tile.classList.remove('lifted');
+    if (sess.target) sess.target.classList.remove('over');
+    document.body.classList.remove('dragging');
+    dock.hidden = true;
+    const to = drop && sess.target && sess.target.dataset.drop;
+    if (to) moveVehicle(sess.id, to);
+  }
+
+  board.addEventListener('pointerdown', (e) => {
+    const tile = e.target.closest('.tile');
+    if (!tile || (e.pointerType === 'mouse' && e.button !== 0)) return;
+    d = { tile, id: tile.dataset.id, pid: e.pointerId, touch: e.pointerType !== 'mouse', x0: e.clientX, y0: e.clientY, x: e.clientX, y: e.clientY, active: false };
+    if (d.touch) d.timer = setTimeout(begin, 380);
+  });
+  window.addEventListener('pointermove', (e) => {
+    if (!d || e.pointerId !== d.pid) return;
+    d.x = e.clientX; d.y = e.clientY;
+    if (!d.active) {
+      const dist = Math.hypot(d.x - d.x0, d.y - d.y0);
+      if (!d.touch && dist > 6) begin();
+      else if (d.touch && dist > 10) { clearTimeout(d.timer); d = null; }   // a scroll, not a drag
+      return;
+    }
+    e.preventDefault();
+    place();
+  }, { passive: false });
+  window.addEventListener('pointerup', (e) => { if (d && e.pointerId === d.pid) finish(true); });
+  window.addEventListener('pointercancel', (e) => { if (d && e.pointerId === d.pid) finish(false); });
+  window.addEventListener('touchmove', (e) => { if (d && d.active) e.preventDefault(); }, { passive: false });
+  window.addEventListener('keydown', (e) => { if (e.key === 'Escape' && d && d.active) finish(false); });
+  board.addEventListener('contextmenu', (e) => { if (e.target.closest('.tile')) e.preventDefault(); });
+  board.addEventListener('click', (e) => {
+    if (suppressClick) { e.preventDefault(); return; }
+    const tile = e.target.closest('.tile');
+    if (tile) return openVehicle(tile.dataset.id);
+    const add = e.target.closest('[data-act="add-here"]');
+    if (add) newVehicle(add.dataset.loc);
+  });
+}
+
+// ------------------------------------------------------------ the dialog
+
+function openSheet(s) {
+  sheet = s;
+  renderSheet();
+  const d = $('#sheet');
+  if (!d.open) d.showModal();
+  $('.sheet-body', d)?.scrollTo(0, 0);
+}
+function closeSheet() { const d = $('#sheet'); if (d.open) d.close(); }
+
+function renderSheet() {
+  if (!sheet) return;
+  const d = $('#sheet');
+  const scroll = $('.sheet-body', d)?.scrollTop || 0;
+  if (sheet.kind === 'vehicle') d.innerHTML = vehicleSheetHtml();
+  else if (sheet.kind === 'settings') d.innerHTML = settingsHtml();
+  else if (sheet.kind === 'export') d.innerHTML = exportHtml();
+  else if (sheet.kind === 'import') d.innerHTML = importHtml();
+  hydratePhotos(d);
+  if (sheet.keepScroll) { const b = $('.sheet-body', d); if (b) b.scrollTop = scroll; sheet.keepScroll = false; }
+  if (sheet.kind === 'vehicle' && (sheet.mode === 'edit' || sheet.mode === 'new')) wireVehicleForm();
+}
+
+function head({ art = '', title, sub = '', tags = '', color = '#0070C0' }) {
+  return '<header class="sheet-head" style="--tc:' + color + '">' +
+    (art ? '<div class="sheet-art">' + art + '</div>' : '') +
+    '<div class="sheet-title"><h2>' + esc(title) + '</h2>' + (sub ? '<p>' + esc(sub) + '</p>' : '') + (tags ? '<div class="sheet-tags">' + tags + '</div>' : '') + '</div>' +
+    '<button type="button" class="icon-btn" data-act="close" aria-label="Close">' + icon('close') + '</button></header>';
+}
+
+// ---------------------------------------------------------- vehicle page
+
+function openVehicle(id, tab = 'details') { openSheet({ kind: 'vehicle', id, tab, mode: 'view' }); }
+function newVehicle(location) {
+  openSheet({ kind: 'vehicle', id: null, tab: 'details', mode: 'new', draft: { type: 'truck', status: 'Active', location: location || (store.locations()[0] || {}).id } });
+}
+
+function vehicleSheetHtml() {
+  if (sheet.mode === 'new') {
+    const t = typeById(sheet.draft.type);
+    return '<div class="sheet-inner">' + head({ art: vehicleSvg(t.id), title: 'Add vehicle', sub: t.label, color: t.color }) +
+      '<div class="sheet-body">' + vehicleFormHtml(sheet.draft) + '</div></div>';
+  }
+  const v = store.byId('vehicles', sheet.id);
+  if (!v || v.deleted) return '<div class="sheet-inner">' + head({ title: 'Vehicle not found' }) + '<div class="sheet-body"><p>This vehicle was deleted.</p></div></div>';
+  const t = typeById(v.type);
+  const nSvc = store.servicesFor(v.id).length, nPh = store.photosFor(v.id).length;
+  const tags = '<span class="loc-tag">' + esc(store.locationName(v.location) || 'Unassigned') + '</span>' +
+    (v.status && v.status !== 'Active' ? '<span class="badge ' + (v.status === 'In Shop' ? 'shop' : 'oos') + '">' + esc(v.status) + '</span>' : '<span class="badge ok">Active</span>');
+  const tabs = [['details', 'Details', 'info'], ['service', 'Service' + (nSvc ? ' (' + nSvc + ')' : ''), 'wrench'], ['photos', 'Photos' + (nPh ? ' (' + nPh + ')' : ''), 'camera'], ['history', 'History', 'history']];
+  let body;
+  if (sheet.mode === 'edit') body = vehicleFormHtml(sheet.draft || v);
+  else if (sheet.tab === 'service') body = serviceTabHtml(v);
+  else if (sheet.tab === 'photos') body = photosTabHtml(v);
+  else if (sheet.tab === 'history') body = historyTabHtml(v);
+  else body = detailsHtml(v);
+  return '<div class="sheet-inner">' +
+    head({ art: vehicleSvg(v.type), title: displayName(v), sub: [v.year, v.makeModel].filter(Boolean).join(' ') || t.label, tags, color: t.color }) +
+    (sheet.mode === 'edit' ? '' : '<nav class="tabs" role="tablist">' + tabs.map(([k, l, i]) => '<button type="button" role="tab" class="tab' + (sheet.tab === k ? ' on' : '') + '" data-tab="' + k + '" aria-selected="' + (sheet.tab === k) + '">' + icon(i) + '<span>' + esc(l) + '</span></button>').join('') + '</nav>') +
+    '<div class="sheet-body">' + body + '</div></div>';
+}
+
+function valueHtml(f, v) {
+  const x = v[f.key];
+  if (x === undefined || x === null || x === '') return '<span class="muted">—</span>';
+  switch (f.kind) {
+    case 'type': return esc(typeById(x).label);
+    case 'location': return esc(store.locationName(x));
+    case 'date': return esc(fmtDate(x));
+    case 'month': return esc(fmtMonth(x));
+    case 'miles': return esc(fmtMiles(x));
+    case 'vin': return '<span class="mono">' + esc(x) + '</span> <button type="button" class="icon-btn tiny" data-act="copy" data-text="' + esc(x) + '" aria-label="Copy VIN">' + icon('copy') + '</button>';
+    default: return esc(x);
+  }
+}
+
+function detailsHtml(v) {
+  const alerts = vehicleAlerts(v);
+  const locs = store.locations();
+  return (alerts.length ? '<ul class="alert-list">' + alerts.map((a) => '<li class="' + a.level + '">' + icon('alert') + esc(a.text) + '</li>').join('') + '</ul>' : '') +
+    '<div class="move-row"><span class="label">Location</span><div class="seg">' +
+    locs.map((l) => '<button type="button" class="seg-btn' + (l.id === v.location ? ' on' : '') + '" data-act="move-to" data-loc="' + esc(l.id) + '">' + esc(l.name) + '</button>').join('') +
+    '</div></div>' +
+    GROUPS.map((g) => '<section class="dl-group"><h3>' + esc(g.title) + '</h3><dl class="dl">' +
+      g.keys.filter((k) => k !== 'location').map((k) => '<div' + (k === 'vin' ? ' class="wide-sm"' : '') + '><dt>' + esc(FIELD[k].label) + '</dt><dd>' + valueHtml(FIELD[k], v) + '</dd></div>').join('') +
+      '</dl></section>').join('') +
+    '<section class="dl-group"><h3>Notes</h3><p class="notes">' + (v.notes ? esc(v.notes) : '<span class="muted">No notes</span>') + '</p></section>' +
+    '<div class="row-between sticky-actions"><button type="button" class="btn ghost danger-text" data-act="delete-vehicle">' + icon('trash') + 'Delete</button>' +
+    '<button type="button" class="btn primary" data-act="edit-vehicle">' + icon('edit') + 'Edit details</button></div>';
+}
+
+function inputHtml(f, v) {
+  const val = v[f.key] ?? '';
+  const name = 'name="' + f.key + '" id="f-' + f.key + '"';
+  switch (f.kind) {
+    case 'type':
+      return '<div class="type-pick" role="radiogroup">' + TYPES.map((t) => '<label class="type-opt" style="--tc:' + t.color + '"><input type="radio" name="type" value="' + t.id + '"' + (val === t.id ? ' checked' : '') + '>' + vehicleSvg(t.id) + '<span>' + esc(t.label) + '</span></label>').join('') + '</div>';
+    case 'status':
+      return '<select ' + name + '>' + STATUSES.map((s) => '<option' + ((val || 'Active') === s ? ' selected' : '') + '>' + s + '</option>').join('') + '</select>';
+    case 'location':
+      return '<select ' + name + '>' + store.locations().map((l) => '<option value="' + esc(l.id) + '"' + (val === l.id ? ' selected' : '') + '>' + esc(l.name) + '</option>').join('') + '</select>';
+    case 'select':
+      return '<select ' + name + '>' + f.options.map((o) => '<option value="' + esc(o) + '"' + (val === o ? ' selected' : '') + '>' + esc(o || '—') + '</option>').join('') + '</select>';
+    case 'textarea': return '<textarea ' + name + ' rows="3">' + esc(val) + '</textarea>';
+    case 'month': return '<input type="month" ' + name + ' value="' + esc(val) + '" placeholder="YYYY-MM">';
+    case 'date': return '<input type="date" ' + name + ' value="' + esc(val) + '">';
+    case 'number': return '<input type="number" inputmode="numeric" min="1950" max="2100" ' + name + ' value="' + esc(val) + '">';
+    case 'miles': return '<input type="text" inputmode="numeric" ' + name + ' value="' + esc(val === '' ? '' : fmtMiles(val)) + '">';
+    case 'vin': return '<input type="text" class="mono" autocapitalize="characters" autocomplete="off" spellcheck="false" maxlength="17" ' + name + ' value="' + esc(val) + '"><small class="hint" id="vinHint"></small>';
+    default:
+      return '<input type="text" ' + name + ' value="' + esc(val) + '"' + (f.key === 'unitId' ? ' autocapitalize="characters" autocomplete="off"' : '') + '>' + (f.hint ? '<small class="hint">' + esc(f.hint) + '</small>' : '');
+  }
+}
+
+function vehicleFormHtml(v) {
+  const isNew = sheet.mode === 'new';
+  return '<form id="vehForm" class="form" autocomplete="off">' +
+    GROUPS.map((g) => '<fieldset><legend>' + esc(g.title) + '</legend><div class="grid">' +
+      g.keys.map((k) => '<label class="field' + (k === 'type' ? ' wide' : '') + '"><span>' + esc(FIELD[k].label) + '</span>' + inputHtml(FIELD[k], v) + '</label>').join('') +
+      '</div></fieldset>').join('') +
+    '<fieldset><legend>Notes</legend>' + inputHtml(FIELD.notes, v) + '</fieldset>' +
+    '<div class="row-end sticky-actions"><button type="button" class="btn ghost" data-act="cancel-edit">Cancel</button><button type="submit" class="btn primary">' + (isNew ? 'Add vehicle' : 'Save') + '</button></div>' +
+    '</form>';
+}
+
+function wireVehicleForm() {
+  const form = $('#vehForm');
+  if (!form) return;
+  const unit = form.elements.unitId;
+  let lastSuggestion = suggestUnitId((sheet.draft || {}).type, (sheet.draft || {}).year, (sheet.draft || {}).vin);
+  const update = () => {
+    const type = (form.querySelector('input[name="type"]:checked') || {}).value;
+    const s = suggestUnitId(type, form.elements.year.value, form.elements.vin.value);
+    unit.placeholder = s || 'e.g. V174660';
+    if (s && (!unit.value || unit.value === lastSuggestion)) unit.value = s;
+    lastSuggestion = s;
+    const vin = normVin(form.elements.vin.value);
+    const hint = $('#vinHint');
+    if (hint) hint.textContent = vin ? vin.length + ' of 17 characters' + (vin.length === 17 ? ' ✓' : '') : 'Tap the VIN sticker or title for the 17 characters';
+    if (sheet.mode === 'new' && type) {
+      const t = typeById(type);
+      const h = $('.sheet-head');
+      h.style.setProperty('--tc', t.color);
+      $('.sheet-art', h).innerHTML = vehicleSvg(type);
+      $('.sheet-title p', h).textContent = t.label;
+    }
+  };
+  form.addEventListener('input', update);
+  form.addEventListener('change', update);
+  update();
+  form.addEventListener('submit', (e) => { e.preventDefault(); saveVehicleForm(form); });
+}
+
+async function saveVehicleForm(form) {
+  const fd = new FormData(form);
+  const out = {};
+  for (const f of FIELDS) {
+    let x = fd.get(f.key);
+    if (x === null) continue;
+    x = String(x).trim();
+    if (f.kind === 'miles' || f.kind === 'number') x = parseNumberLoose(x);
+    else if (f.key === 'vin') x = normVin(x);
+    else if (f.key === 'unitId') x = x.toUpperCase();
+    out[f.key] = x;
+  }
+  if (!out.unitId && !out.vin && !out.makeModel) { toast('Enter at least a New ID, VIN or Make & Model.', { error: true }); return; }
+  const others = store.live('vehicles').filter((v) => v.id !== sheet.id);
+  if (out.vin && others.some((v) => normVin(v.vin) === out.vin)) {
+    if (!(await confirmBox({ title: 'Same VIN as another vehicle', text: 'Another vehicle already has VIN ' + out.vin + '. Save anyway?', ok: 'Save' }))) return;
+  }
+  if (sheet.mode === 'new') {
+    const v = await store.save('vehicles', { id: uid(), createdAt: nowIso(), ...out, mileageUpdated: out.mileageUpdated || (out.mileage ? isoDate() : '') });
+    renderBoard();
+    toast(displayName(v) + ' added to ' + store.locationName(v.location));
+    openVehicle(v.id);
+    return;
+  }
+  const before = store.byId('vehicles', sheet.id);
+  const next = { ...before, ...out };
+  if (out.mileage !== before.mileage && out.mileageUpdated === (before.mileageUpdated || '')) next.mileageUpdated = isoDate();
+  await store.save('vehicles', next);
+  if (before.location !== next.location) await store.save('moves', { id: uid(), vehicleId: next.id, from: before.location, to: next.location, at: nowIso(), note: 'Changed in details' });
+  sheet.mode = 'view'; sheet.draft = null;
+  renderBoard(); renderSheet();
+  toast('Saved');
+}
+
+// -------------------------------------------------------- service records
+
+function serviceTabHtml(v) {
+  if (sheet.svc) return serviceFormHtml(v, sheet.svc);
+  const list = store.servicesFor(v.id);
+  const total = list.reduce((t, s) => t + (Number(s.cost) || 0), 0);
+  return '<div class="row-between"><div class="muted">' + list.length + ' record' + (list.length === 1 ? '' : 's') + (total ? ' · ' + fmtMoney(total) + ' total' : '') + '</div>' +
+    '<button type="button" class="btn primary" data-act="new-service">' + icon('plus') + 'Add service record</button></div>' +
+    (list.length ? '<ul class="svc-list">' + list.map((s) => {
+      const ph = (s.photoIds || []).map((id) => store.byId('photos', id)).filter((p) => p && !p.deleted);
+      return '<li class="svc"><div class="svc-top"><div><b>' + esc(fmtDate(s.date) || 'No date') + '</b> · ' + esc(s.category || 'Service') + '</div><div class="svc-cost">' + esc(fmtMoney(s.cost)) + '</div></div>' +
+        '<div class="svc-meta">' + [s.vendor, s.mileage ? fmtMiles(s.mileage) + ' mi' : '', s.invoiceNo ? 'Invoice ' + s.invoiceNo : ''].filter(Boolean).map(esc).join(' · ') + '</div>' +
+        (s.description ? '<p class="svc-desc">' + esc(s.description) + '</p>' : '') +
+        (ph.length ? '<div class="thumbs small">' + ph.map((p) => thumbHtml(p)).join('') + '</div>' : '') +
+        '<div class="row-end"><button type="button" class="btn small ghost" data-act="edit-service" data-id="' + s.id + '">' + icon('edit') + 'Edit</button></div></li>';
+    }).join('') + '</ul>' : '<div class="empty-note">' + icon('wrench', 'i big') + '<p>No service records yet.</p><p class="muted">Add one after each repair or PM. Take a picture of the receipt with your phone and it is saved with the record.</p></div>');
+}
+
+function serviceFormHtml(v, s) {
+  const cats = SERVICE_CATEGORIES.map((c) => '<option' + (s.category === c ? ' selected' : '') + '>' + esc(c) + '</option>').join('');
+  const existing = (s.photoIds || []).map((id) => store.byId('photos', id)).filter((p) => p && !p.deleted && !(s.removed || []).includes(p.id));
+  const pending = s.pending || [];
+  return '<form id="svcForm" class="form" autocomplete="off"><fieldset><legend>' + (s.id ? 'Edit service record' : 'New service record') + '</legend><div class="grid">' +
+    '<label class="field"><span>Date</span><input type="date" name="date" value="' + esc(s.date || '') + '" required></label>' +
+    '<label class="field"><span>Mileage</span><input type="text" inputmode="numeric" name="mileage" value="' + esc(s.mileage ? fmtMiles(s.mileage) : '') + '" placeholder="' + esc(v.mileage ? 'Last: ' + fmtMiles(v.mileage) : '') + '"></label>' +
+    '<label class="field"><span>Category</span><select name="category">' + cats + '</select></label>' +
+    '<label class="field"><span>Vendor / Shop</span><input type="text" name="vendor" value="' + esc(s.vendor || '') + '" list="vendorList"></label>' +
+    '<label class="field"><span>Cost</span><input type="text" inputmode="decimal" name="cost" value="' + esc(s.cost ?? '') + '" placeholder="$0.00"></label>' +
+    '<label class="field"><span>Invoice #</span><input type="text" name="invoiceNo" value="' + esc(s.invoiceNo || '') + '"></label>' +
+    '<label class="field wide"><span>What was done</span><textarea name="description" rows="3">' + esc(s.description || '') + '</textarea></label>' +
+    '</div><datalist id="vendorList">' + [...new Set(store.live('services').map((x) => x.vendor).filter(Boolean))].map((x) => '<option value="' + esc(x) + '">').join('') + '</datalist>' +
+    '<p class="hint dot-hint" id="dotHint"' + (s.category === 'DOT Inspection' ? '' : ' hidden') + '>Saving sets the next DOT inspection due one year after this date.</p></fieldset>' +
+    '<fieldset><legend>Receipt pictures</legend><div class="row-wrap">' +
+    '<button type="button" class="btn" data-act="receipt-camera">' + icon('camera') + 'Take picture</button>' +
+    '<button type="button" class="btn ghost" data-act="receipt-library">' + icon('image') + 'Choose from photos</button></div>' +
+    '<div class="thumbs">' + existing.map((p) => thumbHtml(p, { removable: true })).join('') +
+    pending.map((p) => '<div class="thumb"><img src="' + p.url + '" alt="New receipt"><span class="thumb-x" data-act="unpending" data-id="' + p.id + '" title="Remove">' + icon('close') + '</span></div>').join('') + '</div></fieldset>' +
+    '<div class="row-between sticky-actions">' + (s.id ? '<button type="button" class="btn ghost danger-text" data-act="delete-service">' + icon('trash') + 'Delete</button>' : '<span></span>') +
+    '<div class="row-end"><button type="button" class="btn ghost" data-act="cancel-service">Cancel</button><button type="submit" class="btn primary">Save record</button></div></div></form>';
+}
+
+function readServiceForm() {
+  const f = $('#svcForm');
+  if (!f) return;
+  const fd = new FormData(f);
+  Object.assign(sheet.svc, {
+    date: fd.get('date'), mileage: parseNumberLoose(fd.get('mileage')), category: fd.get('category'), vendor: String(fd.get('vendor') || '').trim(),
+    cost: parseNumberLoose(fd.get('cost')), invoiceNo: String(fd.get('invoiceNo') || '').trim(), description: String(fd.get('description') || '').trim()
+  });
+}
+
+async function addReceipt(camera) {
+  readServiceForm();
+  const files = await pickFiles(camera ? $('#fileCamera') : $('#fileLibrary'));
+  for (const f of files) {
+    try {
+      const b = await processImage(f);
+      const id = uid();
+      sheet.svc.pending = (sheet.svc.pending || []).concat({ id, ...b, url: URL.createObjectURL(b.thumb) });
+    } catch (e) { toast(e.message, { error: true }); }
+  }
+  sheet.keepScroll = true;
+  renderSheet();
+}
+
+async function saveService() {
+  readServiceForm();
+  const s = sheet.svc;
+  const v = store.byId('vehicles', sheet.id);
+  if (!s.date) { toast('Enter the service date.', { error: true }); return; }
+  const id = s.id || uid();
+  const keep = (s.photoIds || []).filter((pid) => !(s.removed || []).includes(pid));
+  for (const pid of s.removed || []) await store.remove('photos', pid);
+  const added = [];
+  for (const p of s.pending || []) {
+    await store.putBlob(p.id, { full: p.full, thumb: p.thumb });
+    await store.save('photos', { id: p.id, vehicleId: v.id, serviceId: id, kind: 'receipt', caption: [s.category, s.vendor].filter(Boolean).join(' - '), takenAt: nowIso() });
+    added.push(p.id);
+  }
+  const rec = { id, vehicleId: v.id, date: s.date, mileage: s.mileage, category: s.category, vendor: s.vendor, cost: s.cost, invoiceNo: s.invoiceNo, description: s.description, photoIds: keep.concat(added) };
+  await store.save('services', { ...(store.byId('services', id) || {}), ...rec });
+  // Keep the vehicle's mileage and DOT inspection date current.
+  const upd = {};
+  if (s.mileage && (!v.mileage || s.mileage > Number(v.mileage))) { upd.mileage = s.mileage; upd.mileageUpdated = s.date; }
+  if (s.category === 'DOT Inspection') {
+    const [y, m, dd] = s.date.split('-').map(Number);
+    const next = isoDate(new Date(y + 1, m - 1, dd));
+    if (!v.inspectionDue || next > v.inspectionDue) upd.inspectionDue = next;
+  }
+  if (Object.keys(upd).length) await store.save('vehicles', { ...store.byId('vehicles', v.id), ...upd });
+  sheet.svc = null;
+  renderBoard(); renderSheet();
+  toast('Service record saved');
+}
+
+// ------------------------------------------------------------ photos tab
+
+function photosTabHtml(v) {
+  const all = store.photosFor(v.id);
+  const veh = all.filter((p) => p.kind !== 'receipt'), rec = all.filter((p) => p.kind === 'receipt');
+  return '<div class="row-wrap"><button type="button" class="btn primary" data-act="photo-camera">' + icon('camera') + 'Take picture</button>' +
+    '<button type="button" class="btn ghost" data-act="photo-library">' + icon('image') + 'Choose from photos</button></div>' +
+    '<section class="dl-group"><h3>Vehicle pictures <span class="muted">' + veh.length + '</span></h3>' +
+    (veh.length ? '<div class="thumbs">' + veh.map((p) => thumbHtml(p)).join('') + '</div>' : '<p class="muted">No pictures yet. Take one of each side, the VIN plate and any damage.</p>') + '</section>' +
+    '<section class="dl-group"><h3>Receipts <span class="muted">' + rec.length + '</span></h3>' +
+    (rec.length ? '<div class="thumbs">' + rec.map((p) => thumbHtml(p)).join('') + '</div>' : '<p class="muted">Receipts added to service records show here.</p>') + '</section>';
+}
+
+function historyTabHtml(v) {
+  const moves = store.movesFor(v.id);
+  const svcs = store.servicesFor(v.id);
+  const events = moves.map((m) => ({ at: m.at, html: icon('move') + '<div><b>' + esc(store.locationName(m.from) || '—') + ' → ' + esc(store.locationName(m.to)) + '</b><small>' + esc(fmtDateTime(m.at)) + (m.note ? ' · ' + esc(m.note) : '') + '</small></div>' }))
+    .concat(svcs.map((s) => ({ at: (s.date || '') + 'T12:00:00', html: icon('wrench') + '<div><b>' + esc(s.category || 'Service') + (s.cost ? ' · ' + esc(fmtMoney(s.cost)) : '') + '</b><small>' + esc(fmtDate(s.date)) + (s.vendor ? ' · ' + esc(s.vendor) : '') + '</small></div>' })))
+    .sort((a, b) => String(b.at).localeCompare(String(a.at)));
+  return '<ul class="timeline">' + events.map((e) => '<li>' + e.html + '</li>').join('') +
+    '<li>' + icon('plus') + '<div><b>Added to ABS Fleet</b><small>' + esc(fmtDateTime(v.createdAt)) + '</small></div></li></ul>' +
+    '<p class="muted small">Last changed ' + esc(fmtDateTime(v.updatedAt)) + '</p>';
+}
+
+function openLightbox(id) {
+  const p = store.byId('photos', id);
+  if (!p) return;
+  const d = $('#lightbox');
+  const v = store.byId('vehicles', p.vehicleId) || {};
+  d.innerHTML = '<div class="lb-inner"><div class="lb-top"><div><b>' + esc(displayName(v)) + '</b> · ' + (p.kind === 'receipt' ? 'Receipt' : 'Vehicle picture') + '<small>' + esc(fmtDateTime(p.takenAt)) + '</small></div>' +
+    '<button type="button" class="icon-btn light" data-lb="close" aria-label="Close">' + icon('close') + '</button></div>' +
+    '<div class="lb-img"><img data-photo="' + p.id + '" data-size="full" alt=""></div>' +
+    '<div class="lb-bar"><input type="text" id="lbCaption" placeholder="Add a caption" value="' + esc(p.caption || '') + '">' +
+    (p.driveId ? '<a class="btn ghost light" target="_blank" rel="noopener" href="' + drive.fileLink(p.driveId) + '">' + icon('drive') + 'Drive</a>' : '<span class="muted small">Not in Drive yet</span>') +
+    '<button type="button" class="btn ghost light" data-lb="save">' + icon('download') + 'Save</button>' +
+    '<button type="button" class="btn danger" data-lb="delete">' + icon('trash') + '</button></div></div>';
+  hydratePhotos(d);
+  d.showModal();
+  d.onclick = async (e) => {
+    const b = e.target.closest('[data-lb]');
+    if (e.target === d || (b && b.dataset.lb === 'close')) { d.close(); return; }
+    if (!b) return;
+    if (b.dataset.lb === 'save') {
+      const blob = (await store.getBlob(p.id) || {}).full;
+      if (blob) downloadFile(blob, sync.photoFileName(p));
+    } else if (b.dataset.lb === 'delete') {
+      if (!(await confirmBox({ title: 'Delete this picture?', text: p.driveId ? 'It also goes to the trash in Google Drive.' : '', ok: 'Delete', danger: true }))) return;
+      await store.remove('photos', p.id);
+      for (const s of store.live('services').filter((x) => (x.photoIds || []).includes(p.id))) await store.save('services', { ...s, photoIds: s.photoIds.filter((x) => x !== p.id) });
+      d.close(); renderSheet(); toast('Picture deleted');
+    }
+  };
+  d.onclose = async () => {
+    const cap = ($('#lbCaption', d) || {}).value;
+    const cur = store.byId('photos', p.id);
+    if (cur && !cur.deleted && cap !== undefined && cap !== (cur.caption || '')) { await store.save('photos', { ...cur, caption: cap.trim() }); }
+  };
+}
+
+// ------------------------------------------------------------ settings
+
+function syncLabel() {
+  const st = sync.status;
+  if (!drive.isConnected()) return { cls: 'off', text: 'Local only', title: 'Data is saved on this device only. Connect Google Drive in Settings.' };
+  if (!navigator.onLine || st.state === 'offline') return { cls: 'off', text: 'Offline', title: 'Changes are saved here and sync when back online.' };
+  if (st.state === 'syncing') return { cls: 'busy', text: 'Syncing…', title: 'Syncing with Google Drive' };
+  if (!drive.tokenValid() || st.state === 'auth') return { cls: 'warn', text: 'Sign in to sync', title: 'Your Google sign-in expired. Tap to sign in again.' };
+  if (st.state === 'error') return { cls: 'bad', text: 'Sync error', title: st.error };
+  return { cls: 'ok', text: st.lastSync ? 'Synced ' + relTime(st.lastSync) : 'Sync now', title: 'Google Drive: ABS Fleet folder. Tap to sync now.' };
+}
+function renderSyncPill() {
+  const l = syncLabel();
+  const b = $('#syncPill');
+  b.className = 'pill ' + l.cls;
+  b.title = l.title;
+  b.innerHTML = icon('sync', 'i' + (l.cls === 'busy' ? ' spin' : '')) + '<span>' + esc(l.text) + '</span>';
+  if (sheet && sheet.kind === 'settings') { const s = $('#syncState'); if (s) s.innerHTML = syncStateHtml(); }
+}
+async function onSyncPill() {
+  if (!drive.isConnected()) return openSheet({ kind: 'settings' });
+  if (!drive.tokenValid()) return startSignIn();
+  try { await sync.syncNow(); toast('Synced with Google Drive'); } catch (e) { if (!(e instanceof drive.AuthError)) toast(e.message, { error: true }); }
+}
+function startSignIn(silent = false) {
+  const id = clientId();
+  if (!id) { openSheet({ kind: 'settings' }); toast('Add the Google Client ID first (see the setup steps).', { error: true }); return; }
+  if (!navigator.onLine) { toast('You are offline.', { error: true }); return; }
+  drive.signIn(id, { silent });
+}
+
+function syncStateHtml() {
+  const a = drive.getAuth();
+  const st = sync.status;
+  if (!drive.isConnected()) return '<p>Not connected. Fleet data is saved on this device only.</p>';
+  const folders = drive.cachedFolders();
+  return '<p>Connected' + (a.email ? ' as <b>' + esc(a.email) + '</b>' : '') + '. ' + (st.lastSync ? 'Last sync ' + esc(relTime(st.lastSync)) + '.' : 'Not synced yet.') + '</p>' +
+    (st.state === 'error' ? '<p class="error-text">' + esc(st.error) + '</p>' : '') +
+    (folders.root ? '<p><a href="' + drive.folderLink(folders.root) + '" target="_blank" rel="noopener">' + icon('drive') + 'Open the ABS Fleet folder in Google Drive</a></p>' : '');
+}
+
+function settingsHtml() {
+  const cid = clientId();
+  const connected = drive.isConnected();
+  const locs = store.locations();
+  const counts = (id) => store.live('vehicles').filter((v) => v.location === id).length;
+  const ios = /iphone|ipad|ipod/i.test(navigator.userAgent);
+  const standalone = matchMedia('(display-mode: standalone)').matches || navigator.standalone;
+  return '<div class="sheet-inner">' + head({ title: 'Settings', sub: 'ABS Fleet ' + APP_VERSION }) + '<div class="sheet-body">' +
+    '<section class="card"><h3>' + icon('drive') + 'Google Drive sync</h3><div id="syncState">' + syncStateHtml() + '</div>' +
+    '<div class="row-wrap">' +
+    (connected
+      ? '<button type="button" class="btn primary" data-act="sync-now">' + icon('sync') + 'Sync now</button>' +
+        (drive.tokenValid() ? '' : '<button type="button" class="btn" data-act="sign-in">Sign in again</button>') +
+        '<button type="button" class="btn ghost danger-text" data-act="disconnect">Disconnect</button>'
+      : '<button type="button" class="btn primary" data-act="sign-in"' + (cid ? '' : ' disabled') + '>' + icon('drive') + 'Connect Google Drive</button>') +
+    '</div>' +
+    '<label class="check"><input type="checkbox" id="autoSignIn"' + (LS.get('autoSignIn', true) ? ' checked' : '') + '> Sign in again automatically when the app opens</label>' +
+    '<details' + (cid ? '' : ' open') + '><summary>Google Client ID (one-time setup)</summary>' +
+    '<p class="small">Create an OAuth client of type <b>Web application</b> in the <b>ABS Agents</b> Google Cloud project, then paste its Client ID here. Full steps are in the <b>README</b> of the ABS-Fleet repository on GitHub.</p>' +
+    '<label class="field"><span>Client ID</span><input type="text" id="clientIdInput" class="mono" value="' + esc(cid) + '" placeholder="1234-abc.apps.googleusercontent.com" spellcheck="false"></label>' +
+    '<div class="field"><span>Authorized JavaScript origin</span><div class="copy-row"><code>' + esc(location.origin) + '</code><button type="button" class="icon-btn tiny" data-act="copy" data-text="' + esc(location.origin) + '">' + icon('copy') + '</button></div></div>' +
+    '<div class="field"><span>Authorized redirect URI</span><div class="copy-row"><code>' + esc(drive.redirectUri()) + '</code><button type="button" class="icon-btn tiny" data-act="copy" data-text="' + esc(drive.redirectUri()) + '">' + icon('copy') + '</button></div></div>' +
+    '<button type="button" class="btn" data-act="save-client">Save Client ID</button></details></section>' +
+
+    '<section class="card"><h3>' + icon('move') + 'Locations</h3><p class="small muted">The lots on the board. Rename one here; a location with vehicles in it can\'t be removed.</p>' +
+    '<ul class="loc-list">' + locs.map((l) => '<li><input type="text" value="' + esc(l.name) + '" data-loc-name="' + esc(l.id) + '" aria-label="Location name"><span class="muted">' + counts(l.id) + '</span>' +
+      '<button type="button" class="icon-btn tiny" data-act="remove-loc" data-loc="' + esc(l.id) + '"' + (counts(l.id) || locs.length < 2 ? ' disabled' : '') + ' aria-label="Remove">' + icon('trash') + '</button></li>').join('') + '</ul>' +
+    '<div class="row-wrap"><input type="text" id="newLoc" placeholder="New location name"><button type="button" class="btn" data-act="add-loc">' + icon('plus') + 'Add</button></div></section>' +
+
+    '<section class="card"><h3>' + icon('download') + 'Data</h3>' +
+    '<p class="small">Bring in the vehicle list: pick the <b>ABS Vehicle list</b> Excel file (one sheet per location) or a workbook exported from this app. Vehicles are matched by VIN, then New ID; a blank cell never erases what is already here.</p>' +
+    '<div class="row-wrap"><button type="button" class="btn" data-act="import">' + icon('upload') + 'Import from Excel</button>' +
+    '<button type="button" class="btn" data-act="export">' + icon('download') + 'Export to Excel</button>' +
+    '<button type="button" class="btn ghost" data-act="backup">Download backup (.json)</button></div></section>' +
+
+    '<section class="card"><h3>' + icon('install') + 'Install the app</h3>' +
+    (standalone ? '<p>Installed. It opens from your home screen / Start menu like any other app.</p>'
+      : deferredInstall ? '<p>Install ABS Fleet so it opens in its own window and works offline.</p><button type="button" class="btn primary" data-act="install">' + icon('install') + 'Install ABS Fleet</button>'
+        : ios ? '<p>On iPhone: tap the <b>Share</b> button in Safari, then <b>Add to Home Screen</b>.</p>'
+          : '<p>In Chrome or Edge: open the browser menu and choose <b>Install ABS Fleet</b> (or <b>Apps → Install this site as an app</b>). On Android: menu → <b>Add to Home screen</b>.</p>') +
+    '</section>' +
+    '<p class="muted small center">Vehicles: ' + store.live('vehicles').length + ' · Service records: ' + store.live('services').length + ' · Pictures: ' + store.live('photos').length + '</p>' +
+    '</div></div>';
+}
+
+// ------------------------------------------------------------ export
+
+function exportHtml() {
+  const connected = drive.isConnected() && drive.tokenValid();
+  return '<div class="sheet-inner">' + head({ title: 'Export to Excel', sub: sync.exportFileName() }) + '<div class="sheet-body">' +
+    '<p>One workbook with every record:</p><ul class="bullets">' +
+    '<li><b>Summary</b>: vehicles per location and type, in shop, reminders</li>' +
+    '<li><b>All Vehicles</b> plus one sheet per location (' + store.locations().map((l) => esc(l.name)).join(', ') + ')</li>' +
+    '<li><b>Service Records</b> with costs and links to the receipt pictures</li>' +
+    '<li><b>Moves</b> between locations and <b>Photos</b> with Google Drive links</li></ul>' +
+    '<div class="row-wrap"><button type="button" class="btn primary" data-act="export-download">' + icon('download') + 'Download Excel file</button>' +
+    (connected ? '<button type="button" class="btn" data-act="export-drive">' + icon('drive') + 'Save to Google Drive</button>' : '') +
+    (navigator.canShare ? '<button type="button" class="btn ghost" data-act="export-share">Share…</button>' : '') + '</div>' +
+    (connected ? '' : '<p class="muted small">Connect Google Drive in Settings to also save exports to the ABS Fleet / Exports folder.</p>') +
+    '<div id="exportResult"></div></div></div>';
+}
+
+async function runExport(how) {
+  const out = $('#exportResult');
+  out.innerHTML = '<p class="muted">Building the workbook…</p>';
+  try {
+    const blob = await excel.buildWorkbook();
+    const name = sync.exportFileName();
+    if (how === 'download') { downloadFile(blob, name); out.innerHTML = '<p>Downloaded <b>' + esc(name) + '</b>.</p>'; }
+    else if (how === 'share') {
+      const file = new File([blob], name, { type: blob.type });
+      if (navigator.canShare && navigator.canShare({ files: [file] })) await navigator.share({ files: [file], title: name });
+      else downloadFile(blob, name);
+      out.innerHTML = '';
+    } else {
+      const f = await sync.saveExportToDrive(blob, name);
+      out.innerHTML = '<p>Saved to Google Drive: <a href="' + esc(f.webViewLink || drive.fileLink(f.id)) + '" target="_blank" rel="noopener">' + esc(name) + '</a></p>';
+    }
+  } catch (e) {
+    if (e && e.name === 'AbortError') { out.innerHTML = ''; return; }
+    out.innerHTML = '<p class="error-text">' + esc(e.message || String(e)) + '</p>';
+  }
+}
+
+// ------------------------------------------------------------ import
+
+async function startImport() {
+  const files = await pickFiles($('#fileExcel'));
+  if (!files.length) return;
+  openSheet({ kind: 'import', busy: true, fileName: files[0].name });
+  try {
+    const rows = await excel.readWorkbook(files[0]);
+    const plan = planImport({ vehicles: store.data.vehicles, locations: store.locations() }, rows);
+    sheet = { kind: 'import', rows, plan, fileName: files[0].name };
+  } catch (e) {
+    sheet = { kind: 'import', error: e.message || String(e), fileName: files[0].name };
+  }
+  renderSheet();
+}
+
+function importHtml() {
+  const s = sheet;
+  let body;
+  if (s.busy) body = '<p class="muted">Reading ' + esc(s.fileName) + '…</p>';
+  else if (s.error) body = '<p class="error-text">' + esc(s.error) + '</p>';
+  else {
+    const { summary, addedLocations, vehicles, moves } = s.plan;
+    const n = s.rows.length;
+    body = n ? '<p>Found <b>' + n + '</b> vehicle' + (n === 1 ? '' : 's') + ' in <b>' + esc(s.fileName) + '</b>.</p>' +
+      '<ul class="bullets"><li><b>' + summary.added + '</b> new</li><li><b>' + summary.updated + '</b> updated' + (moves.length ? ' (' + moves.length + ' moved to another location)' : '') + '</li><li><b>' + summary.unchanged + '</b> already up to date</li>' +
+      (addedLocations.length ? '<li>New location' + (addedLocations.length > 1 ? 's' : '') + ': <b>' + addedLocations.map(esc).join(', ') + '</b></li>' : '') +
+      (summary.noLocation ? '<li>' + summary.noLocation + ' without a location go to <b>' + esc((s.plan.locations[0] || {}).name || '') + '</b></li>' : '') + '</ul>' +
+      (vehicles.length ? '<div class="preview"><table><thead><tr><th>New ID</th><th>Type</th><th>Year / Make & Model</th><th>Location</th></tr></thead><tbody>' +
+        vehicles.slice(0, 200).map((v) => '<tr><td>' + esc(v.unitId) + '</td><td>' + esc(typeById(v.type).label) + '</td><td>' + esc([v.year, v.makeModel].filter(Boolean).join(' ')) + '</td><td>' + esc((s.plan.locations.find((l) => l.id === v.location) || {}).name || '') + '</td></tr>').join('') +
+        '</tbody></table></div>' : '') +
+      '<div class="row-end sticky-actions"><button type="button" class="btn ghost" data-act="close">Cancel</button><button type="button" class="btn primary" data-act="do-import"' + (vehicles.length ? '' : ' disabled') + '>Import ' + vehicles.length + ' vehicle' + (vehicles.length === 1 ? '' : 's') + '</button></div>'
+      : '<p>No vehicles found in <b>' + esc(s.fileName) + '</b>. The sheet needs a heading row with SERIAL / VIN (or New ID, Year and Make & Model).</p>';
+  }
+  return '<div class="sheet-inner">' + head({ title: 'Import from Excel' }) + '<div class="sheet-body">' + body + '</div></div>';
+}
+
+async function doImport() {
+  const { plan } = sheet;
+  if (plan.addedLocations.length) await store.saveMeta({ ...store.data.meta, locations: plan.locations });
+  await store.saveMany('vehicles', plan.vehicles);
+  await store.saveMany('moves', plan.moves);
+  closeSheet();
+  renderBoard();
+  toast('Imported: ' + plan.summary.added + ' new, ' + plan.summary.updated + ' updated');
+}
+
+// ------------------------------------------------------------ dialog clicks
+
+async function onSheetClick(e) {
+  const b = e.target.closest('[data-act], [data-tab]');
+  if (e.target === $('#sheet')) { closeSheet(); return; }   // backdrop
+  if (!b) return;
+  if (b.dataset.tab) { sheet.tab = b.dataset.tab; sheet.svc = null; renderSheet(); $('.sheet-body')?.scrollTo(0, 0); return; }
+  const act = b.dataset.act;
+  const v = sheet && sheet.id ? store.byId('vehicles', sheet.id) : null;
+  switch (act) {
+    case 'close': closeSheet(); break;
+    case 'copy':
+      try { await navigator.clipboard.writeText(b.dataset.text); toast('Copied'); } catch (err) { toast(b.dataset.text); }
+      break;
+    case 'move-to': if (v) await moveVehicle(v.id, b.dataset.loc, 'Moved from the vehicle page'); break;
+    case 'edit-vehicle': sheet.mode = 'edit'; sheet.draft = { ...v }; renderSheet(); $('.sheet-body')?.scrollTo(0, 0); break;
+    case 'cancel-edit':
+      if (sheet.mode === 'new') closeSheet(); else { sheet.mode = 'view'; sheet.draft = null; renderSheet(); }
+      break;
+    case 'delete-vehicle':
+      if (!(await confirmBox({ title: 'Delete ' + displayName(v) + '?', text: 'Its service records and pictures are deleted too (from every synced device).', ok: 'Delete', danger: true }))) return;
+      for (const s of store.servicesFor(v.id)) await store.remove('services', s.id);
+      for (const p of store.photosFor(v.id)) await store.remove('photos', p.id);
+      await store.remove('vehicles', v.id);
+      closeSheet(); renderBoard(); toast(displayName(v) + ' deleted');
+      break;
+    case 'new-service': sheet.svc = { date: isoDate(), category: SERVICE_CATEGORIES[0], photoIds: [] }; renderSheet(); break;
+    case 'edit-service': sheet.svc = JSON.parse(JSON.stringify(store.byId('services', b.dataset.id))); renderSheet(); break;
+    case 'cancel-service': sheet.svc = null; renderSheet(); break;
+    case 'delete-service': {
+      if (!(await confirmBox({ title: 'Delete this service record?', text: 'Its receipt pictures are deleted too.', ok: 'Delete', danger: true }))) return;
+      for (const pid of sheet.svc.photoIds || []) await store.remove('photos', pid);
+      await store.remove('services', sheet.svc.id);
+      sheet.svc = null; renderSheet(); toast('Service record deleted');
+      break;
+    }
+    case 'receipt-camera': addReceipt(true); break;
+    case 'receipt-library': addReceipt(false); break;
+    case 'unreceipt': e.stopPropagation(); readServiceForm(); sheet.svc.removed = (sheet.svc.removed || []).concat(b.dataset.id); sheet.keepScroll = true; renderSheet(); break;
+    case 'unpending': readServiceForm(); sheet.svc.pending = sheet.svc.pending.filter((p) => p.id !== b.dataset.id); sheet.keepScroll = true; renderSheet(); break;
+    case 'photo': if (!e.target.closest('[data-act="unreceipt"]')) openLightbox(b.dataset.id); break;
+    case 'photo-camera':
+    case 'photo-library': {
+      const files = await pickFiles(act === 'photo-camera' ? $('#fileCamera') : $('#fileLibrary'));
+      if (!files.length) return;
+      const added = await addPhotos(files, { vehicleId: v.id });
+      renderSheet();
+      if (added.length) toast(added.length === 1 ? 'Picture saved' : added.length + ' pictures saved');
+      break;
+    }
+    case 'sign-in': startSignIn(); break;
+    case 'sync-now': onSyncPill(); break;
+    case 'disconnect':
+      if (!(await confirmBox({ title: 'Disconnect Google Drive?', text: 'Data stays on this device and in Drive; this device just stops syncing.', ok: 'Disconnect' }))) return;
+      await drive.disconnect(); renderSyncPill(); renderSheet();
+      break;
+    case 'save-client': {
+      const val = $('#clientIdInput').value.trim();
+      LS.set('clientId', val);
+      toast(val ? 'Client ID saved' : 'Client ID cleared');
+      renderSheet();
+      break;
+    }
+    case 'add-loc': {
+      const name = $('#newLoc').value.trim();
+      if (!name) return;
+      const locs = store.locations();
+      if (locs.some((l) => l.name.toLowerCase() === name.toLowerCase())) { toast('That location already exists', { error: true }); return; }
+      let id = slug(name); while (locs.some((l) => l.id === id)) id += '-2';
+      await store.saveMeta({ ...store.data.meta, locations: locs.concat({ id, name }) });
+      renderBoard(); renderSheet();
+      break;
+    }
+    case 'remove-loc':
+      await store.saveMeta({ ...store.data.meta, locations: store.locations().filter((l) => l.id !== b.dataset.loc) });
+      renderBoard(); renderSheet();
+      break;
+    case 'import': startImport(); break;
+    case 'do-import': doImport(); break;
+    case 'export': openSheet({ kind: 'export' }); break;
+    case 'export-download': runExport('download'); break;
+    case 'export-drive': runExport('drive'); break;
+    case 'export-share': runExport('share'); break;
+    case 'backup': downloadFile(new Blob([JSON.stringify(store.snapshot(), null, 1)], { type: 'application/json' }), 'ABS Fleet backup ' + isoDate() + '.json'); break;
+    case 'install':
+      if (deferredInstall) { deferredInstall.prompt(); await deferredInstall.userChoice; deferredInstall = null; renderSheet(); }
+      break;
+  }
+}
+
+function onSheetChange(e) {
+  if (e.target.id === 'autoSignIn') LS.set('autoSignIn', e.target.checked);
+  if (e.target.dataset.locName) {
+    const name = e.target.value.trim();
+    if (!name) { renderSheet(); return; }
+    store.saveMeta({ ...store.data.meta, locations: store.locations().map((l) => (l.id === e.target.dataset.locName ? { ...l, name } : l)) }).then(renderBoard);
+  }
+  if (e.target.name === 'category') { const h = $('#dotHint'); if (h) h.hidden = e.target.value !== 'DOT Inspection'; }
+}
+
+// ------------------------------------------------------------ start-up
+
+async function main() {
+  const back = drive.handleRedirect();
+  await store.load();
+  await sync.init();
+  if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
+
+  $('#q').addEventListener('input', (e) => { filter.q = e.target.value; renderBoard(); });
+  $('#typeChips').addEventListener('click', (e) => { const c = e.target.closest('[data-type]'); if (c) { filter.type = c.dataset.type; renderBoard(); } });
+  $('#toggleChips').addEventListener('click', (e) => { const c = e.target.closest('[data-toggle]'); if (c) { filter[c.dataset.toggle] = !filter[c.dataset.toggle]; renderBoard(); } });
+  $('#addBtn').addEventListener('click', () => newVehicle());
+  $('#emptyAdd').addEventListener('click', () => newVehicle());
+  $('#emptyImport').addEventListener('click', () => startImport());
+  $('#exportBtn').addEventListener('click', () => openSheet({ kind: 'export' }));
+  $('#settingsBtn').addEventListener('click', () => openSheet({ kind: 'settings' }));
+  $('#syncPill').addEventListener('click', onSyncPill);
+  const dlg = $('#sheet');
+  dlg.addEventListener('click', onSheetClick);
+  dlg.addEventListener('change', onSheetChange);
+  dlg.addEventListener('submit', (e) => { if (e.target.id === 'svcForm') { e.preventDefault(); saveService(); } });
+  dlg.addEventListener('close', () => { sheet = null; });
+  setupDrag();
+
+  sync.onStatus(() => {
+    renderSyncPill();
+    if (sync.status.state === 'done') { renderBoard(); if (sheet && sheet.kind === 'vehicle' && sheet.mode === 'view' && !sheet.svc) { sheet.keepScroll = true; renderSheet(); } }
+  });
+  window.addEventListener('online', () => { renderSyncPill(); sync.schedule(500); });
+  window.addEventListener('offline', renderSyncPill);
+  window.addEventListener('beforeinstallprompt', (e) => { e.preventDefault(); deferredInstall = e; if (sheet && sheet.kind === 'settings') renderSheet(); });
+  setInterval(renderSyncPill, 60000);
+  document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible' && drive.tokenValid()) sync.schedule(300); });
+
+  renderBoard();
+  renderSyncPill();
+
+  if (back && back.ok) {
+    toast('Connected to Google Drive');
+    sync.syncNow().catch(() => {});
+  } else if (back && back.error && !back.silent) {
+    toast('Google sign-in: ' + back.error, { error: true, timeout: 8000 });
+  } else if (drive.isConnected()) {
+    if (drive.tokenValid()) sync.syncNow().catch(() => {});
+    else if (!back && LS.get('autoSignIn', true) && navigator.onLine && clientId() && !sessionStorage.getItem('absFleet.silentTried')) {
+      sessionStorage.setItem('absFleet.silentTried', '1');
+      setTimeout(() => startSignIn(true), 400);
+    }
+  }
+
+  if ('serviceWorker' in navigator && location.protocol !== 'file:') navigator.serviceWorker.register('sw.js').catch(() => {});
+}
+
+main().catch((e) => {
+  console.error(e);
+  document.body.insertAdjacentHTML('afterbegin', '<div class="fatal">ABS Fleet could not start: ' + esc(e.message || e) + '</div>');
+});
