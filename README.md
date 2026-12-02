@@ -3,7 +3,9 @@
 Fleet records for Arkansas Beverage Sales: one app for the desktop and the phone.
 
 - **Board of lots.** Hot Springs and Morrilton (add or rename locations in Settings). Every truck,
-  trailer, box truck, van and car is a tile with its own picture. Drag a tile to another lot to move
+  trailer, box truck, van and car is a tile with its own picture, matched to the make: a long-hood
+  day cab for Peterbilts, a sloped-hood cab for Freightliners and Internationals, side-bay or box
+  trailers, cab-over or conventional box trucks, a cutaway moving van and a compact car. Drag a tile to another lot to move
   it. On a phone, press and hold a tile, then drop it on a location in the bar at the bottom. Each
   move is logged, and **Undo** is offered right after.
 - **Vehicle page.** Tap a tile to see New ID, ID #, year, make & model, VIN (copy button), tag,
@@ -18,9 +20,13 @@ Fleet records for Arkansas Beverage Sales: one app for the desktop and the phone
   Records (with links to the receipt pictures), Moves and Photos, in the ABS report style: bold
   Calibri, blue heading row, columns sized to fit, US Letter landscape. You can download it or
   save it to Drive.
-- **Excel import.** Pick the *ABS Vehicle list* workbook (one sheet per location, with the VEHICLES /
-  Tractors / TRAILERS sections) or a workbook exported from this app. Vehicles are matched by VIN,
-  then by New ID. A blank cell never erases what the app already has.
+- **Excel import.** Pick the *ABS Vehicle list - MASTER* workbook (one sheet per location, with the
+  VEHICLES / Tractors / TRAILERS sections) or a workbook exported from this app. Vehicles are
+  matched by VIN, then by New ID. A blank cell never erases what the app already has. The import
+  skips the Sold-Decommissioned sheet, forklifts, pallet jacks and floor scrubbers. It reads
+  *Samsara Review* / *VIN in Samsara* and *Repair Status*, and marks a vehicle In Shop when its
+  notes say it is at a shop (e.g. "At Rush", "At River Valley"). An old generic sheet (Sheet1)
+  only fills in blanks.
 - **Google Drive sync.** Everything is saved on the device first, so the app works offline. Once
   Drive is connected, every change is copied to **My Drive / ABS Fleet** within a few seconds, and
   the other devices pick it up the next time they open or sync. That folder holds:
