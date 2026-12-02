@@ -1,93 +1,22 @@
-// Vehicle pictures for the lot tiles, the drag ghost and the vehicle page.
-// One modern flat-silhouette style for every type: a solid body in the type's
-// colour, light window cut-outs, dark wheels set off from the body by a thin
-// gap (the --veh-gap colour, i.e. the card behind) and a light hub ring.
-// All face right on a 160 x 80 canvas, wheels centred on y 62.
-// One picture per type (the make & model is shown as text). Drawn from scratch.
+// Vehicle pictures for the lot tiles, the drag ghost and the vehicle page:
+// one picture per type (icons/vehicles/*.webp), made in Canva in one flat
+// colour style: red semi tractor, Budweiser box trailer, Budweiser box truck
+// with a blue cab, white Budweiser cargo van and car. The make & model shows
+// as text on the tile. Backgrounds are transparent, so they suit both themes.
 import { typeById } from './model.js';
 
-const GAP = 'var(--veh-gap, #fff)';
-const TIRE = 'var(--veh-tire, #1f2933)';
-const HUB = 'var(--veh-hub, #fff)';
-const GLASS = 'var(--veh-glass, #e6f1fb)';
-const SHADE = 'rgba(0,0,0,.22)';
-const SHINE = 'rgba(255,255,255,.18)';
-const LAMP = '#ffe58a';
-
-const wheel = (x, r = 10, y = 62) =>
-  `<circle cx="${x}" cy="${y}" r="${r + 2.5}" fill="${GAP}"/>` +
-  `<circle cx="${x}" cy="${y}" r="${r}" fill="${TIRE}"/>` +
-  `<circle cx="${x}" cy="${y}" r="${r * 0.48}" fill="${HUB}"/>` +
-  `<circle cx="${x}" cy="${y}" r="${r * 0.2}" fill="${TIRE}"/>`;
-const ground = (x1, x2) => `<rect x="${x1}" y="75" width="${x2 - x1}" height="2.2" rx="1.1" fill="${SHADE}" opacity=".5"/>`;
-
-const BODIES = {
-  // Semi tractor with tall stack, rounded cab roof and a long square hood.
-  truck: (c) => `
-    ${ground(8, 154)}
-    <rect x="54" y="6" width="5" height="46" rx="2.5" fill="${c}"/>
-    <path d="M51 10q0-6 6-6h2v6z" fill="${c}"/>
-    <path d="M8 46h52v14H8z" fill="${c}"/>
-    <path d="M62 56V20q0-10 10-10h10q14 0 18 14l2 6v26z" fill="${c}"/>
-    <path d="M96 30h48q8 0 8 8v18H96z" fill="${c}"/>
-    <path d="M78 18h7q7 0 10 8l1 3H78z" fill="${GLASS}"/>
-    <rect x="67" y="20" width="7" height="2.6" rx="1.3" fill="${GLASS}"/>
-    <rect x="66" y="12" width="22" height="3" rx="1.5" fill="${SHINE}"/>
-    <rect x="146" y="34" width="5" height="4" rx="1.5" fill="${LAMP}"/>
-    <rect x="144" y="54" width="12" height="5" rx="2.5" fill="${c}"/>
-    <rect x="16" y="42" width="34" height="4" rx="2" fill="${c}"/>
-    ${wheel(24)}${wheel(46)}${wheel(128)}`,
-
-  // Box (dry van) trailer facing right: landing gear at the front, tandem axle at the back.
-  trailer: (c) => `
-    ${ground(6, 154)}
-    <rect x="6" y="10" width="148" height="42" rx="4" fill="${c}"/>
-    <rect x="6" y="10" width="148" height="4" rx="2" fill="${SHINE}"/>
-    <rect x="6" y="54" width="148" height="5" rx="2.5" fill="${c}"/>
-    <rect x="128" y="58" width="4" height="12" fill="${c}"/><rect x="123" y="69" width="14" height="4" rx="2" fill="${c}"/>
-    ${wheel(26)}${wheel(50)}`,
-
-  // Straight box truck: tall box, gap, then the cab.
-  box: (c) => `
-    ${ground(8, 154)}
-    <rect x="8" y="8" width="96" height="46" rx="4" fill="${c}"/>
-    <rect x="8" y="8" width="96" height="4" rx="2" fill="${SHINE}"/>
-    <path d="M108 56V26q0-6 6-6h18q5 0 8 4l10 14q2 3 2 6v12z" fill="${c}"/>
-    <path d="M114 26h17q3 0 5 3l6 9h-28z" fill="${GLASS}"/>
-    <rect x="146" y="44" width="5" height="4" rx="1.5" fill="${LAMP}"/>
-    <rect x="8" y="54" width="146" height="6" rx="3" fill="${c}"/>
-    ${wheel(34)}${wheel(128)}`,
-
-  // High-roof cargo van.
-  van: (c) => `
-    ${ground(8, 154)}
-    <path d="M8 60V18q0-10 10-10h76q10 0 16 8l16 20q20 3 26 9q4 4 4 9v6z" fill="${c}"/>
-    <path d="M100 18h3q5 0 8 4l12 15h-23z" fill="${GLASS}"/>
-    <path d="M86 18h10v19H86z" fill="${GLASS}"/>
-    <rect x="8" y="12" width="96" height="3" rx="1.5" fill="${SHINE}"/>
-    <rect x="22" y="48" width="96" height="2.5" rx="1.25" fill="${GLASS}" opacity=".8"/>
-    <rect x="88" y="41" width="7" height="2.4" rx="1.2" fill="${GLASS}"/>
-    <rect x="10" y="26" width="3" height="12" rx="1.5" fill="${GLASS}" opacity=".9"/>
-    <path d="M146 44q5 1 7 5h-7z" fill="${LAMP}"/>
-    ${wheel(38)}${wheel(128)}`,
-
-  // Compact sedan.
-  car: (c) => `
-    ${ground(8, 154)}
-    <path d="M8 60v-12q0-6 6-8l18-4q14-14 24-18q8-3 20-3h12q14 0 26 12l8 8q22 2 30 8q4 3 4 9v8z" fill="${c}"/>
-    <path d="M60 22q6-3 16-3h4v17H42q10-10 18-14z" fill="${GLASS}"/>
-    <path d="M86 19h2q10 0 18 8l8 9H86z" fill="${GLASS}"/>
-    <rect x="34" y="38" width="96" height="2.5" rx="1.25" fill="${SHINE}"/>
-    <path d="M144 46q6 1 8 5h-8z" fill="${LAMP}"/>
-    <rect x="9" y="44" width="4" height="5" rx="1.5" fill="#e05252"/>
-    ${wheel(40)}${wheel(124)}`
+export const VEHICLE_PICTURES = {
+  truck: 'icons/vehicles/truck.webp',
+  trailer: 'icons/vehicles/trailer.webp',
+  box: 'icons/vehicles/box.webp',
+  van: 'icons/vehicles/van.webp',
+  car: 'icons/vehicles/car.webp'
 };
 
-// One picture per type; the make & model is shown as text on the tile.
 export function vehicleSvg(type, { title = '', className = 'veh-svg' } = {}) {
   const t = typeById(type);
-  const draw = BODIES[t.id] || BODIES.car;
-  return `<svg class="${className}" viewBox="0 0 160 80" role="img" aria-label="${t.label}${title ? ': ' + title : ''}">${draw(t.color)}</svg>`;
+  const src = VEHICLE_PICTURES[t.id] || VEHICLE_PICTURES.car;
+  return `<img class="${className}" src="${src}" alt="${t.label}${title ? ': ' + title : ''}" draggable="false" decoding="async">`;
 }
 
 // Small line icons for buttons.
