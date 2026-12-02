@@ -1,7 +1,7 @@
 // Service worker: keeps the app working offline. Network first for the app's
 // own files (so a new version shows as soon as it is online), the saved copy
 // when offline. Google sign-in and Drive calls are never cached.
-const CACHE = 'abs-fleet-v3';
+const CACHE = 'abs-fleet-v4';
 const SHELL = [
   './', 'index.html', 'config.js', 'manifest.webmanifest', 'css/app.css',
   'js/app.js', 'js/model.js', 'js/db.js', 'js/store.js', 'js/drive.js', 'js/sync.js', 'js/excel.js', 'js/icons.js',
