@@ -3,8 +3,7 @@
 // colour, light window cut-outs, dark wheels set off from the body by a thin
 // gap (the --veh-gap colour, i.e. the card behind) and a light hub ring.
 // All face right on a 160 x 80 canvas, wheels centred on y 62.
-// Trucks follow the make: a long flat hood (Peterbilt style) or a shorter
-// sloped hood (Freightliner / International style). Drawn from scratch.
+// One picture per type (the make & model is shown as text). Drawn from scratch.
 import { typeById } from './model.js';
 
 const GAP = 'var(--veh-gap, #fff)';
@@ -23,27 +22,21 @@ const wheel = (x, r = 10, y = 62) =>
 const ground = (x1, x2) => `<rect x="${x1}" y="75" width="${x2 - x1}" height="2.2" rx="1.1" fill="${SHADE}" opacity=".5"/>`;
 
 const BODIES = {
-  // Semi tractor with tall stack, rounded cab roof and a long hood.
-  truck: (c, v) => {
-    const long = v === 'long';
-    const hood = long
-      ? 'M96 30h48q8 0 8 8v18H96z'                       // flat, square hood
-      : 'M96 28q26 2 46 10q10 4 10 12v6H96z';            // sloped hood
-    return `
+  // Semi tractor with tall stack, rounded cab roof and a long square hood.
+  truck: (c) => `
     ${ground(8, 154)}
     <rect x="54" y="6" width="5" height="46" rx="2.5" fill="${c}"/>
     <path d="M51 10q0-6 6-6h2v6z" fill="${c}"/>
     <path d="M8 46h52v14H8z" fill="${c}"/>
     <path d="M62 56V20q0-10 10-10h10q14 0 18 14l2 6v26z" fill="${c}"/>
-    <path d="${hood}" fill="${c}"/>
+    <path d="M96 30h48q8 0 8 8v18H96z" fill="${c}"/>
     <path d="M78 18h7q7 0 10 8l1 3H78z" fill="${GLASS}"/>
     <rect x="67" y="20" width="7" height="2.6" rx="1.3" fill="${GLASS}"/>
     <rect x="66" y="12" width="22" height="3" rx="1.5" fill="${SHINE}"/>
-    <rect x="${long ? 146 : 148}" y="${long ? 34 : 40}" width="5" height="4" rx="1.5" fill="${LAMP}"/>
+    <rect x="146" y="34" width="5" height="4" rx="1.5" fill="${LAMP}"/>
     <rect x="144" y="54" width="12" height="5" rx="2.5" fill="${c}"/>
     <rect x="16" y="42" width="34" height="4" rx="2" fill="${c}"/>
-    ${wheel(24)}${wheel(46)}${wheel(128)}`;
-  },
+    ${wheel(24)}${wheel(46)}${wheel(128)}`,
 
   // Box (dry van) trailer facing right: landing gear at the front, tandem axle at the back.
   trailer: (c) => `
@@ -90,17 +83,11 @@ const BODIES = {
     ${wheel(40)}${wheel(124)}`
 };
 
-// Which drawing suits a vehicle, from its make & model.
-export function variantFor(type, makeModel = '') {
-  const m = String(makeModel || '').toLowerCase();
-  if (type === 'truck') return /peterbilt|peterbuilt|kenworth|mack|western star/.test(m) ? 'long' : 'sloped';
-  return '';
-}
-
-export function vehicleSvg(type, { make = '', title = '', className = 'veh-svg' } = {}) {
+// One picture per type; the make & model is shown as text on the tile.
+export function vehicleSvg(type, { title = '', className = 'veh-svg' } = {}) {
   const t = typeById(type);
   const draw = BODIES[t.id] || BODIES.car;
-  return `<svg class="${className}" viewBox="0 0 160 80" role="img" aria-label="${t.label}${title ? ': ' + title : ''}">${draw(t.color, variantFor(t.id, make))}</svg>`;
+  return `<svg class="${className}" viewBox="0 0 160 80" role="img" aria-label="${t.label}${title ? ': ' + title : ''}">${draw(t.color)}</svg>`;
 }
 
 // Small line icons for buttons.
