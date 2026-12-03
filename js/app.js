@@ -13,7 +13,7 @@ import {
 import { readZip } from './zip.js';
 import { vehicleSvg, icon } from './icons.js';
 
-const APP_VERSION = '1.4.1';
+const APP_VERSION = '1.5.0';
 const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -162,6 +162,7 @@ function thumbHtml(p, { removable = false } = {}) {
   return '<button type="button" class="thumb" data-act="photo" data-id="' + p.id + '">' +
     '<img data-photo="' + p.id + '" alt="' + esc(p.caption || (p.kind === 'receipt' ? 'Receipt' : 'Vehicle photo')) + '">' +
     (p.driveId ? '' : '<span class="thumb-flag" title="Not in Google Drive yet">' + icon('upload') + '</span>') +
+    ((store.byId('vehicles', p.vehicleId) || {}).coverPhotoId === p.id ? '<span class="thumb-star" title="Vehicle picture">★</span>' : '') +
     (removable ? '<span class="thumb-x" data-act="unreceipt" data-id="' + p.id + '" title="Remove">' + icon('close') + '</span>' : '') +
     '</button>';
 }
@@ -177,6 +178,25 @@ function matches(v) {
   return [v.unitId, v.oldId, v.vin, v.tag, v.driver, v.makeModel, v.year, v.decal, v.notes].some((x) => String(x ?? '').toLowerCase().includes(q));
 }
 
+// The vehicle's own picture when one is chosen (star in Photos), else its drawing.
+function coverPhoto(v) {
+  const p = v && v.coverPhotoId ? store.byId('photos', v.coverPhotoId) : null;
+  return p && !p.deleted ? p : null;
+}
+function artHtml(v) {
+  const p = coverPhoto(v);
+  return p ? '<img class="veh-photo" data-cover="' + p.id + '" data-type="' + esc(v.type) + '" alt="' + esc(displayName(v)) + '">' : vehicleSvg(v.type);
+}
+// Load chosen pictures; show the drawing when one isn't on this device yet.
+function hydrateCovers(root) {
+  for (const img of $$('img[data-cover]', root)) {
+    const p = store.byId('photos', img.dataset.cover);
+    const fallback = () => { if (img.isConnected) img.outerHTML = vehicleSvg(img.dataset.type); };
+    if (!p) { fallback(); continue; }
+    photoUrl(p, 'thumb').then((u) => { if (u) img.src = u; else fallback(); }).catch(fallback);
+  }
+}
+
 function tileHtml(v) {
   const t = typeById(v.type);
   const alerts = vehicleAlerts(v);
@@ -184,7 +204,7 @@ function tileHtml(v) {
   const status = v.status && v.status !== 'Active' ? '<span class="badge ' + (v.status === 'In Shop' ? 'shop' : 'oos') + '">' + esc(v.status) + '</span>' : '';
   const meta = [v.driver, v.tag].filter(Boolean).map(esc).join(' · ');
   return '<button type="button" class="tile" data-id="' + v.id + '" style="--tc:' + t.color + '" aria-label="' + esc(displayName(v)) + ', ' + esc(t.label) + '">' +
-    '<span class="tile-art">' + vehicleSvg(v.type) + '</span>' +
+    '<span class="tile-art">' + artHtml(v) + '</span>' +
     '<span class="tile-id">' + esc(displayName(v)) + '</span>' +
     '<span class="tile-sub">' + esc([v.year, v.makeModel].filter(Boolean).join(' ') || t.label) + '</span>' +
     (meta ? '<span class="tile-meta">' + meta + '</span>' : '') +
@@ -233,6 +253,7 @@ function renderBoard() {
   const orphans = vehicles.filter((v) => !known.has(v.location));
   if (orphans.length) lots.push(lotHtml({ id: '', name: 'Unassigned' }, orphans.filter(matches).sort(cmp), orphans));
   $('#board').innerHTML = lots.join('');
+  hydrateCovers($('#board'));
   $('#board').classList.toggle('empty-fleet', !everything.length);
   $('#emptyFleet').hidden = !!everything.length;
 }
@@ -382,6 +403,7 @@ function renderSheet() {
   else if (sheet.kind === 'mileage') d.innerHTML = mileageHtml();
   else if (sheet.kind === 'photos') d.innerHTML = photoImportHtml();
   hydratePhotos(d);
+  hydrateCovers(d);
   if (sheet.keepScroll) { const b = $('.sheet-body', d); if (b) b.scrollTop = scroll; sheet.keepScroll = false; }
   if (sheet.kind === 'vehicle' && (sheet.mode === 'edit' || sheet.mode === 'new')) wireVehicleForm();
 }
@@ -420,7 +442,7 @@ function vehicleSheetHtml() {
   else if (sheet.tab === 'history') body = historyTabHtml(v);
   else body = detailsHtml(v);
   return '<div class="sheet-inner">' +
-    head({ art: vehicleSvg(v.type), title: displayName(v), sub: [v.year, v.makeModel].filter(Boolean).join(' ') || t.label, tags, color: t.color }) +
+    head({ art: artHtml(v), title: displayName(v), sub: [v.year, v.makeModel].filter(Boolean).join(' ') || t.label, tags, color: t.color }) +
     (sheet.mode === 'edit' ? '' : '<nav class="tabs" role="tablist">' + tabs.map(([k, l, i]) => '<button type="button" role="tab" class="tab' + (sheet.tab === k ? ' on' : '') + '" data-tab="' + k + '" aria-selected="' + (sheet.tab === k) + '">' + icon(i) + '<span>' + esc(l) + '</span></button>').join('') + '</nav>') +
     '<div class="sheet-body">' + body + '</div></div>';
 }
@@ -682,6 +704,7 @@ function openLightbox(id) {
     '<div class="lb-img"><img data-photo="' + p.id + '" data-size="full" alt=""></div>' +
     '<div class="lb-bar"><input type="text" id="lbCaption" placeholder="Add a caption" value="' + esc(p.caption || '') + '">' +
     (p.driveId ? '<a class="btn ghost light" target="_blank" rel="noopener" href="' + drive.fileLink(p.driveId) + '">' + icon('drive') + 'Drive</a>' : '<span class="muted small">Not in Drive yet</span>') +
+    '<button type="button" class="btn light' + (v.coverPhotoId === p.id ? ' ghost' : ' primary') + '" data-lb="cover">★ ' + (v.coverPhotoId === p.id ? 'Remove as vehicle picture' : 'Use as vehicle picture') + '</button>' +
     '<button type="button" class="btn ghost light" data-lb="save">' + icon('download') + 'Save</button>' +
     '<button type="button" class="btn danger" data-lb="delete">' + icon('trash') + '</button></div></div>';
   hydratePhotos(d);
@@ -690,12 +713,23 @@ function openLightbox(id) {
     const b = e.target.closest('[data-lb]');
     if (e.target === d || (b && b.dataset.lb === 'close')) { d.close(); return; }
     if (!b) return;
+    if (b.dataset.lb === 'cover') {
+      const cur = store.byId('vehicles', p.vehicleId);
+      if (!cur) return;
+      const on = cur.coverPhotoId !== p.id;
+      await store.save('vehicles', { ...cur, coverPhotoId: on ? p.id : '' });
+      d.close(); renderBoard(); renderSheet();
+      toast(on ? 'This picture now shows on ' + displayName(cur) + '\'s tile' : displayName(cur) + ' shows its drawing again');
+      return;
+    }
     if (b.dataset.lb === 'save') {
       const blob = (await store.getBlob(p.id) || {}).full;
       if (blob) downloadFile(blob, sync.photoFileName(p));
     } else if (b.dataset.lb === 'delete') {
       if (!(await confirmBox({ title: 'Delete this picture?', text: p.driveId ? 'It also goes to the trash in Google Drive.' : '', ok: 'Delete', danger: true }))) return;
       await store.remove('photos', p.id);
+      const owner = store.byId('vehicles', p.vehicleId);
+      if (owner && owner.coverPhotoId === p.id) await store.save('vehicles', { ...owner, coverPhotoId: '' });
       for (const s of store.live('services').filter((x) => (x.photoIds || []).includes(p.id))) await store.save('services', { ...s, photoIds: s.photoIds.filter((x) => x !== p.id) });
       d.close(); renderSheet(); toast('Picture deleted');
     }
@@ -889,7 +923,7 @@ function archiveHtml() {
     .sort((a, b) => String(b.soldDate || '').localeCompare(String(a.soldDate || '')) || cmp(a, b));
   const body = list.length
     ? '<ul class="arch-list">' + list.map((v) => '<li><button type="button" class="arch-row" data-act="open-vehicle" data-id="' + v.id + '">' +
-        '<span class="arch-art">' + vehicleSvg(v.type) + '</span>' +
+        '<span class="arch-art">' + artHtml(v) + '</span>' +
         '<span class="arch-main"><b>' + esc(displayName(v)) + '</b><span>' + esc([v.year, v.makeModel].filter(Boolean).join(' ')) + '</span>' +
         (v.notes ? '<small>' + esc(v.notes.split('\n')[0]) + '</small>' : '') + '</span>' +
         '<span class="arch-side">' + esc(v.soldDate ? fmtDate(v.soldDate) : 'No date') + '<small>' + esc(store.locationName(v.location)) + '</small></span>' +
@@ -1001,6 +1035,7 @@ function photoImportHtml() {
       (s.groups.length ? '<div class="preview"><table><thead><tr><th>Vehicle</th><th>Make & Model</th><th>Pictures</th></tr></thead><tbody>' +
         s.groups.map((g) => '<tr><td>' + esc(displayName(g.v)) + (isArchived(g.v) ? ' <small class="muted">(Archive)</small>' : '') + '</td><td>' + esc([g.v.year, g.v.makeModel].filter(Boolean).join(' ')) + '</td><td>' + g.items.length + '</td></tr>').join('') +
         '</tbody></table></div>' : '') +
+      '<label class="check"><input type="checkbox" id="phCover"> Use each vehicle\'s first picture as its board picture (only vehicles without one)</label>' +
       (folders.length ? '<details><summary>Folders with no matching vehicle (' + folders.length + ')</summary><ul class="bullets small">' + folders.slice(0, 40).map((f) => '<li>' + esc(f) + '</li>').join('') + '</ul></details>' : '') +
       '<div class="row-end sticky-actions"><button type="button" class="btn ghost" data-act="close">Cancel</button><button type="button" class="btn primary" data-act="do-photos"' + (n ? '' : ' disabled') + '>Import ' + n + ' picture' + (n === 1 ? '' : 's') + '</button></div>';
   }
@@ -1016,13 +1051,13 @@ async function processImport(blob) {
   } finally { if (bmp.close) bmp.close(); }
 }
 
-async function doPhotoImport() {
+async function doPhotoImport(useAsCover = false) {
   const groups = sheet.groups;
   const todo = groups.reduce((t, g) => t + g.items.length, 0);
   sheet = { kind: 'photos', stage: 'working', todo };
   renderSheet();
   let done = 0, i = 0, batch = [];
-  const failed = [], touched = new Set();
+  const failed = [], touched = new Set(), firstOf = new Map();
   for (const g of groups) {
     for (const it of g.items) {
       i++;
@@ -1031,6 +1066,7 @@ async function doPhotoImport() {
         const p = { id: uid(), vehicleId: g.v.id, kind: 'vehicle', caption: '', takenAt: (it.date && !isNaN(it.date) ? it.date : new Date()).toISOString(), source: it.path };
         await store.putBlob(p.id, b);
         batch.push(p); done++; touched.add(g.v.id);
+        if (!firstOf.has(g.v.id)) firstOf.set(g.v.id, p.id);
         if (batch.length >= 10) { await store.saveMany('photos', batch, { quiet: true }); batch = []; }
       } catch (e) {
         failed.push(it.path + (/heic|heif/i.test(it.path) ? ' (HEIC: this browser cannot read it)' : ''));
@@ -1041,6 +1077,11 @@ async function doPhotoImport() {
     }
   }
   if (batch.length) await store.saveMany('photos', batch, { quiet: true });
+  if (useAsCover) {
+    const covers = [...firstOf.keys()].map((vid) => store.byId('vehicles', vid)).filter((v) => v && !v.coverPhotoId)
+      .map((v) => ({ ...v, coverPhotoId: firstOf.get(v.id) }));
+    if (covers.length) await store.saveMany('vehicles', covers, { quiet: true });
+  }
   sync.schedule(500);
   sheet = { kind: 'photos', stage: 'done', done, failed, vehicles: touched.size };
   renderSheet();
@@ -1127,7 +1168,7 @@ async function onSheetClick(e) {
     case 'import': startImport(); break;
     case 'photos-zip': startPhotoImport('zip'); break;
     case 'photos-folder': startPhotoImport('folder'); break;
-    case 'do-photos': doPhotoImport(); break;
+    case 'do-photos': doPhotoImport(!!($('#phCover') || {}).checked); break;
     case 'open-vehicle': openVehicle(b.dataset.id); break;
     case 'mileage-loc': sheet.loc = b.dataset.loc; renderSheet(); break;
     case 'unarchive':

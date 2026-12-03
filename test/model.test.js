@@ -245,3 +245,21 @@ test('photo files match vehicles by the New ID in the folder or file name', () =
   assert.ok(!isImageName('__MACOSX/a/._IMG_1.jpeg'));
   assert.ok(!isImageName('notes.txt'));
 });
+
+test('sold vehicles never add a lot: an unknown location goes in their notes', () => {
+  const rows = parseWorkbookRows([{ name: 'ABS Sold-Decommissioned', rows: [
+    ['Location', 'New ID', 'Asset Type:', 'OLD ID #', 'YEAR', 'MAKE & MODEL', 'SERIAL', 'Notes:'],
+    ['Camden', null, 'Tractor', 69, 2011, 'International 4400', '1HSMKAAN9BJ000009', null],
+    ['Hot Springs', null, 'Car', 9, 2010, 'Toyota Matrix', '2T1KU4EE2AC000010', 'Sold']
+  ] }]);
+  const plan = planImport({ vehicles: [], locations: DEFAULT_LOCATIONS }, rows, '2026-12-01T00:00:00.000Z');
+  assert.deepEqual(plan.addedLocations, []);
+  assert.equal(plan.locations.length, 2);
+  const tractor = plan.vehicles.find((v) => v.vin === '1HSMKAAN9BJ000009');
+  assert.equal(tractor.status, 'Sold / Retired');
+  assert.equal(tractor.location, '');
+  assert.match(tractor.notes, /^Location: Camden/);
+  assert.equal(tractor.unitId, 'T110009');
+  assert.equal(plan.vehicles.find((v) => v.vin === '2T1KU4EE2AC000010').location, 'hot-springs');
+  assert.equal(plan.summary.noLocation, 0);
+});
