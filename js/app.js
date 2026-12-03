@@ -13,7 +13,7 @@ import {
 import { readZip } from './zip.js';
 import { vehicleSvg, icon } from './icons.js';
 
-const APP_VERSION = '1.5.0';
+const APP_VERSION = '1.5.1';
 const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -747,7 +747,7 @@ function syncLabel() {
   const st = sync.status;
   if (!drive.isConnected()) return { cls: 'off', text: 'Local only', title: 'Data is saved on this device only. Connect Google Drive in Settings.' };
   if (!navigator.onLine || st.state === 'offline') return { cls: 'off', text: 'Offline', title: 'Changes are saved here and sync when back online.' };
-  if (st.state === 'syncing') return { cls: 'busy', text: 'Syncing…', title: 'Syncing with Google Drive' };
+  if (st.state === 'syncing') return { cls: 'busy', text: st.progress ? st.progress.replace('Uploading photos', 'Photos') : 'Syncing…', title: st.progress || 'Syncing with Google Drive' };
   if (!drive.tokenValid() || st.state === 'auth') return { cls: 'warn', text: 'Sign in to sync', title: 'Your Google sign-in expired. Tap to sign in again.' };
   if (st.state === 'error') return { cls: 'bad', text: 'Sync error', title: st.error };
   return { cls: 'ok', text: st.lastSync ? 'Synced ' + relTime(st.lastSync) : 'Sync now', title: 'Google Drive: ABS Fleet folder. Tap to sync now.' };
@@ -779,6 +779,7 @@ function syncStateHtml() {
   const folders = drive.cachedFolders();
   return '<p>Connected' + (a.email ? ' as <b>' + esc(a.email) + '</b>' : '') + '. ' + (st.lastSync ? 'Last sync ' + esc(relTime(st.lastSync)) + '.' : 'Not synced yet.') + '</p>' +
     (st.state === 'error' ? '<p class="error-text">' + esc(st.error) + '</p>' : '') +
+    (st.state === 'syncing' && st.progress ? '<p>' + esc(st.progress) + '… keep the app open until it finishes.</p>' : '') +
     (folders.root ? '<p><a href="' + drive.folderLink(folders.root) + '" target="_blank" rel="noopener">' + icon('drive') + 'Open the ABS Fleet folder in Google Drive</a></p>' : '');
 }
 
