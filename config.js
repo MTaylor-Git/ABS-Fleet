@@ -4,5 +4,5 @@
 // a secret; Google only accepts it from the addresses listed on the client.
 // Leave it empty to enter it in the app's Settings instead.
 window.ABS_FLEET_CONFIG = {
-  googleClientId: ''
+  googleClientId: '848008136850-1gcqd1g69brvt0mtsalv3lu11it07o2s.apps.googleusercontent.com'
 };
