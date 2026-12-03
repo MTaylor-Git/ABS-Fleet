@@ -16,6 +16,16 @@ Fleet records for Arkansas Beverage Sales: one app for the desktop and the phone
   Pictures are shrunk to about 250 KB each.
 - **Reminders.** A red or amber dot on a tile means the registration has expired or is due, or a
   DOT inspection or service is due. The **Reminders** and **In Shop** chips filter the board.
+- **Archive.** Set a vehicle's Status to *Sold / Retired* and it leaves the board for the **Archive**
+  (toolbar chip), keeping its history, pictures and notes. **Return to fleet** brings it back.
+  The master list's Sold-Decommissioned sheet imports straight into the Archive.
+- **Quick mileage.** The **Mileage** button on each lot lists that location's vehicles (trailers
+  left out) with a box for the new reading; one Save updates them all and dates them today.
+  Readings lower than before ask first.
+- **Photo import.** **Settings → Import photos** takes a ZIP (or a folder on a computer) with a
+  folder per vehicle New ID, like the Drive folders *Fleet / Hot Springs / V174669 / IMG_7719.jpeg*.
+  Each picture is shrunk to 1600 px (about 250 KB) and added to its vehicle; `T148702` matches
+  `TR148702`. Pictures already imported from the same path are skipped.
 - **Excel export.** One workbook with Summary, All Vehicles, one sheet per location, Service
   Records (with links to the receipt pictures), Moves and Photos, in the ABS report style: bold
   Calibri, blue heading row, columns sized to fit, US Letter landscape. You can download it or

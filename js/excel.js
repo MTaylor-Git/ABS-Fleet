@@ -4,7 +4,7 @@
 // row 2, frozen heading, no gridlines, columns sized to fit, no wrapping,
 // US Letter landscape, Narrow margins, all columns on one page wide.
 import * as store from './store.js';
-import { TYPES, typeById, STATUSES, parseWorkbookRows, compareUnit, vehicleAlerts } from './model.js';
+import { TYPES, typeById, STATUSES, ARCHIVED, isArchived, parseWorkbookRows, compareUnit, vehicleAlerts } from './model.js';
 import { fileLink } from './drive.js';
 
 let loading = null;
@@ -113,17 +113,19 @@ export async function buildWorkbook() {
   wb.creator = 'ABS Fleet';
   wb.created = new Date();
 
-  const vehicles = store.live('vehicles');
+  const allVehicles = store.live('vehicles');
+  const vehicles = allVehicles.filter((v) => !isArchived(v));   // the current fleet
+  const archived = allVehicles.filter(isArchived);
   const services = store.live('services');
   const photos = store.live('photos');
   const locs = store.locations();
   const locIndex = (id) => { const i = locs.findIndex((l) => l.id === id); return i < 0 ? 999 : i; };
-  const sorted = vehicles.slice().sort((a, b) => locIndex(a.location) - locIndex(b.location) || typeOrder(a) - typeOrder(b) || compareUnit(a, b));
+  const sorted = allVehicles.slice().sort((a, b) => locIndex(a.location) - locIndex(b.location) || typeOrder(a) - typeOrder(b) || compareUnit(a, b));
   const svcBy = new Map();
   for (const s of services) { if (!svcBy.has(s.vehicleId)) svcBy.set(s.vehicleId, []); svcBy.get(s.vehicleId).push(s); }
   const lastSvc = (v) => (svcBy.get(v.id) || []).reduce((m, s) => (!m || String(s.date) > String(m.date) ? s : m), null);
   const svcCost = (v) => (svcBy.get(v.id) || []).reduce((t, s) => t + (Number(s.cost) || 0), 0);
-  const vById = new Map(vehicles.map((v) => [v.id, v]));
+  const vById = new Map(allVehicles.map((v) => [v.id, v]));
   const unit = (id) => (vById.get(id) || {}).unitId || '';
 
   // Summary: vehicles per location and type, plus status and reminders.
@@ -131,7 +133,7 @@ export async function buildWorkbook() {
     .concat(TYPES.map((t) => ({ label: t.plural, kind: 'count', value: (r) => r.byType[t.id] })))
     .concat([
       { label: 'Total', kind: 'count', value: (r) => r.total },
-      ...STATUSES.slice(1).map((s) => ({ label: s, kind: 'count', value: (r) => r.byStatus[s] })),
+      ...STATUSES.slice(1).filter((s) => s !== ARCHIVED).map((s) => ({ label: s, kind: 'count', value: (r) => r.byStatus[s] })),
       { label: 'Reminders', kind: 'count', value: (r) => r.alerts }
     ]);
   const summarize = (name, list) => {
@@ -164,6 +166,7 @@ export async function buildWorkbook() {
     { label: 'Mileage', kind: 'miles', value: (v) => v.mileage },
     { label: 'Mileage Updated', kind: 'date', value: (v) => v.mileageUpdated },
     { label: 'Status', kind: 'text', value: (v) => v.status || 'Active' },
+    { label: 'Sold / Retired Date', kind: 'date', value: (v) => v.soldDate },
     { label: 'Samsara', kind: 'text', value: (v) => v.samsara },
     { label: 'DOT Inspection Due', kind: 'date', value: (v) => v.inspectionDue },
     { label: 'Next Service Date', kind: 'date', value: (v) => v.nextServiceDate },
@@ -175,13 +178,15 @@ export async function buildWorkbook() {
   ];
   addSheet(wb, 'All Vehicles', vehicleCols, sorted, { table: 'AllVehicles' });
   const perLocCols = vehicleCols.slice(1);
-  const used = new Set(['summary', 'all vehicles', 'service records', 'moves', 'photos']);
+  const used = new Set(['summary', 'all vehicles', 'archive', 'service records', 'moves', 'photos']);
   for (const l of locs) {
     let nm = l.name.replace(/[\[\]:*?\/\\]/g, ' ').trim().slice(0, 31) || 'Location';
     while (used.has(nm.toLowerCase())) nm = nm.slice(0, 28) + ' 2';
     used.add(nm.toLowerCase());
-    addSheet(wb, nm, perLocCols, sorted.filter((v) => v.location === l.id));
+    addSheet(wb, nm, perLocCols, sorted.filter((v) => v.location === l.id && !isArchived(v)));
   }
+  // Sold / retired vehicles, newest sale first.
+  addSheet(wb, 'Archive', vehicleCols, archived.slice().sort((a, b) => String(b.soldDate || '').localeCompare(String(a.soldDate || '')) || compareUnit(a, b)));
 
   const photoById = new Map(photos.map((p) => [p.id, p]));
   const serviceCols = [

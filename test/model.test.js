@@ -4,7 +4,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   suggestUnitId, inferType, parseMonthLoose, parseDateLoose, parseNumberLoose,
-  parseWorkbookRows, planImport, mergeData, mergeById, signature, vehicleAlerts, DEFAULT_LOCATIONS, samsaraFrom, cleanUnitId
+  parseWorkbookRows, planImport, mergeData, mergeById, signature, vehicleAlerts, DEFAULT_LOCATIONS, samsaraFrom, cleanUnitId, matchPhotoToVehicle, isImageName
 } from '../js/model.js';
 
 test('New ID = type prefix + 2-digit year + last 4 of VIN', () => {
@@ -185,12 +185,24 @@ test('master list: sold sheet, equipment, ID labels, Samsara, shop', () => {
       [null, null, null, 'Yale Pallet Jack', 'A245606235V', null, 'Rt 771']
     ] },
     { name: 'ABS Sold-Decommissioned', rows: [
-      ['Location', 'New ID', 'Asset Type:', 'OLD ID #', 'YEAR', 'MAKE & MODEL', 'SERIAL'],
-      ['Hot Springs', 'C140009', 'Car', null, 2014, 'Ford Edge', '2FMDK3GC5EBA00009']
+      ['Location', 'New ID', 'Asset Type:', 'OLD ID #', 'YEAR', 'MAKE & MODEL', 'SERIAL', 'Notes:'],
+      ['Hot Springs', 'C140009', 'Car', null, 2014, 'Ford Edge', '2FMDK3GC5EBA00009', 'Sold 9.7.26 (water pump)'],
+      ['Hot Springs', null, 'Trailor', 41, 2003, 'Mickey 20 Bay', '5CWRA46233H000008', 'SOLD 6/18/2025'],
+      ['Morrilton', null, 'Tractor', null, 2011, 'International 4400', '1HMKAAN5BJ000007', 'Listed as sold by mistake']
     ] }
   ]);
   const by = Object.fromEntries(rows.map((r) => [r.unitId, r]));
-  assert.deepEqual(Object.keys(by).sort(), ['T090002', 'T110007', 'T120003', 'TL880005', 'TR240006', 'V170001']);
+  assert.deepEqual(Object.keys(by).sort(), ['', 'C140009', 'T090002', 'T110007', 'T120003', 'TL880005', 'TR240006', 'V170001']);
+  // Sold sheet -> Archive, with the sale date from the notes.
+  assert.equal(by.C140009.status, 'Sold / Retired');
+  assert.equal(by.C140009.soldDate, '2026-09-07');
+  const mickey = rows.find((r) => r.vin === '5CWRA46233H000008');
+  assert.equal(mickey.type, 'trailer');
+  assert.equal(mickey.status, 'Sold / Retired');
+  assert.equal(mickey.soldDate, '2025-06-18');
+  assert.equal(mickey._location, 'Hot Springs');
+  // On a current sheet too: stays current.
+  assert.equal(by.T110007.status, 'In Shop');
   assert.equal(by.V170001.tag, 'NEW-TAG', 'the location sheet wins over the old Sheet1');
   assert.equal(by.V170001.samsara, 'Yes');
   assert.equal(by.V170001.regExp, '2026-07');
@@ -218,4 +230,18 @@ test('Samsara wording and New ID labels', () => {
   assert.equal(cleanUnitId('22724-V174665'), 'V174665');
   assert.equal(cleanUnitId('NEW T259783'), 'T259783');
   assert.equal(cleanUnitId('TR148702'), 'TR148702');
+});
+
+test('photo files match vehicles by the New ID in the folder or file name', () => {
+  const vehicles = [{ id: 'a', unitId: 'V174669' }, { id: 'b', unitId: 'TR148702' }, { id: 'c', unitId: 'TL133044' }, { id: 'd', unitId: 'C223221', deleted: true }];
+  const m = (p) => (matchPhotoToVehicle(p, vehicles) || {}).id || null;
+  assert.equal(m('Fleet/Hot Springs/V174669/IMG_7719.jpeg'), 'a');
+  assert.equal(m('Morrilton/T148702/IMG_1.jpeg'), 'b', 'T folder = TR vehicle');
+  assert.equal(m('TL133044 - side.jpg'), 'c');
+  assert.equal(m('Hot Springs/C223221/IMG_7714.jpeg'), null, 'deleted vehicles are not matched');
+  assert.equal(m('Hot Springs/Undocumented - C89769/IMG.jpeg'), null);
+  assert.equal(m('Camden/Trailer Need Vin/IMG.jpeg'), null);
+  assert.ok(isImageName('a/b/IMG_1.JPEG'));
+  assert.ok(!isImageName('__MACOSX/a/._IMG_1.jpeg'));
+  assert.ok(!isImageName('notes.txt'));
 });
