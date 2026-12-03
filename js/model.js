@@ -27,7 +27,10 @@ export const TYPES = [
 ];
 export const typeById = (id) => TYPES.find((t) => t.id === id) || TYPES[TYPES.length - 1];
 
-export const STATUSES = ['Active', 'In Shop', 'Out of Service'];
+export const ARCHIVED = 'Sold / Retired';
+export const STATUSES = ['Active', 'In Shop', 'Out of Service', ARCHIVED];
+// Sold / retired vehicles leave the board and live in the Archive.
+export const isArchived = (v) => !!v && v.status === ARCHIVED;
 
 export const SERVICE_CATEGORIES = [
   'Oil Change / PM', 'Tires', 'Brakes', 'DOT Inspection', 'Repair',
@@ -56,6 +59,7 @@ export const FIELDS = [
   { key: 'mileage', label: 'Mileage', kind: 'miles' },
   { key: 'mileageUpdated', label: 'Mileage Updated', kind: 'date' },
   { key: 'status', label: 'Status', kind: 'status' },
+  { key: 'soldDate', label: 'Sold / Retired Date', kind: 'date' },
   { key: 'location', label: 'Location', kind: 'location' },
   { key: 'samsara', label: 'Samsara', kind: 'select', options: ['', 'Yes', 'No', 'Needs Repair'] },
   { key: 'inspectionDue', label: 'DOT Inspection Due', kind: 'date' },
@@ -168,7 +172,7 @@ export function inferType({ unitId, makeModel, section, explicit } = {}) {
   if (ex) {
     const hit = TYPES.find((t) => t.id === ex || t.label.toLowerCase() === ex || t.plural.toLowerCase() === ex);
     if (hit) return hit.id;
-    if (/trailer/.test(ex)) return 'trailer';
+    if (/trail/.test(ex)) return 'trailer';
     if (/box/.test(ex)) return 'box';
     if (/van/.test(ex)) return 'van';
     if (/truck|tractor/.test(ex)) return 'truck';
@@ -282,6 +286,7 @@ export function signature(data) {
 
 const HEADER_RULES = [
   ['location', /location$/],
+  ['soldDate', /^sold/],
   ['decalCompleted', /decal\s*completed/],
   ['mileageUpdated', /mileage\s*(updated|date)|odometer\s*date/],
   ['nextServiceMiles', /next\s*service\s*(mil|odo)/],
@@ -302,7 +307,7 @@ const HEADER_RULES = [
   ['mileage', /mileage|odometer|^miles$/],
   ['regExp', /registration/],
   ['status', /^status$/],
-  ['type', /^type$/],
+  ['type', /^(asset\s*)?type$/],
   ['notes', /^notes?/]
 ];
 
@@ -356,7 +361,14 @@ export function samsaraFrom(text) {
 // Forklifts, pallet jacks, floor scrubbers and the like on the same sheets.
 const EQUIPMENT = /fork\s*lift|pallet\s*jack|walk(ie)?\s*rider|\brider\b|scrub|scrubber|srubber|scruber|sweeper/i;
 // Sheets that list vehicles no longer in the fleet.
-const SKIP_SHEET = /sold|decommission|retired|inactive|undoc/i;
+const SKIP_SHEET = /undoc/i;
+// Sheets that list vehicles no longer in the fleet: read into the Archive.
+const SOLD_SHEET = /sold|decommission|retired|inactive/i;
+// "SOLD 5/31/2022", "Sold 9.7.26 (...)" -> the sale date.
+export function soldDateFrom(notes) {
+  const m = /\bsold\s*:?\s*(\d{1,2})[\/.](\d{1,2})[\/.](\d{2,4})/i.exec(String(notes || ''));
+  return m ? parseDateLoose(m[1] + '/' + m[2] + '/' + m[3]) : '';
+}
 // The New ID, without a label in front: "6BAY-T091082" -> T091082,
 // "22724-V174665" -> V174665 (route 724), "NEW T259783" -> T259783.
 export function cleanUnitId(v) {
@@ -372,10 +384,14 @@ export function cleanUnitId(v) {
 export function parseWorkbookRows(sheets) {
   const usable = (sheets || []).filter((sh) => !SKIP_SHEET.test(sh.name || ''));
   const generic = (sh) => /^sheet\s*\d*$/i.test(sh.name || '');
-  const ordered = usable.filter((sh) => !generic(sh)).concat(usable.filter(generic));
+  const sold = (sh) => SOLD_SHEET.test(sh.name || '');
+  // Current location sheets first, then sold sheets, then generic ones.
+  const ordered = usable.filter((sh) => !generic(sh) && !sold(sh))
+    .concat(usable.filter((sh) => sold(sh) && !generic(sh)), usable.filter(generic));
   const found = [];
   for (const sheet of ordered) {
     const genericName = generic(sheet);
+    const soldSheet = sold(sheet);
     let map = null, section = '';
     for (const row of sheet.rows || []) {
       const m = mapHeaderRow(row);
@@ -410,6 +426,7 @@ export function parseWorkbookRows(sheets) {
         inspectionDue: parseDateLoose(get('inspectionDue')),
         nextServiceDate: parseDateLoose(get('nextServiceDate')),
         nextServiceMiles: parseNumberLoose(get('nextServiceMiles')),
+        soldDate: parseDateLoose(get('soldDate')),
         notes,
         status: statusFrom([notes, samsaraText].join(' '), get('status'))
       };
@@ -418,6 +435,11 @@ export function parseWorkbookRows(sheets) {
       const loc = text(get('location'));
       rec._location = loc || (genericName ? '' : String(sheet.name || '').trim());
       rec._supplementOnly = genericName;
+      if (soldSheet) {
+        rec._archived = true;
+        rec.status = ARCHIVED;
+        rec.soldDate = soldDateFrom(notes);
+      }
       if (rec.year !== null && (rec.year < 1950 || rec.year > 2100)) rec.year = null;
       found.push(rec);
     }
@@ -429,6 +451,8 @@ export function parseWorkbookRows(sheets) {
   for (const r of found) {
     const sameId = r.unitId && byId.get(r.unitId);
     const cur = (r.vin && byVin.get(r.vin)) || (sameId && !(r.vin && sameId.vin && sameId.vin !== r.vin) ? sameId : null);
+    // A vehicle on a current sheet stays current even if a sold sheet lists it too.
+    if (cur && r._archived && !cur._archived) continue;
     if (!cur) {
       if (r._supplementOnly && anyNamed) continue;
       if (r.vin) byVin.set(r.vin, r);
@@ -437,13 +461,13 @@ export function parseWorkbookRows(sheets) {
       continue;
     }
     for (const [k, v] of Object.entries(r)) {
-      if (k === '_supplementOnly') continue;
+      if (k === '_supplementOnly' || k === '_archived') continue;
       if ((cur[k] === '' || cur[k] === null || cur[k] === undefined) && v !== '' && v !== null && v !== undefined) cur[k] = v;
     }
     if (cur.vin && !byVin.has(cur.vin)) byVin.set(cur.vin, cur);
     if (cur.unitId && !byId.has(cur.unitId)) byId.set(cur.unitId, cur);
   }
-  for (const r of out) delete r._supplementOnly;
+  for (const r of out) { delete r._supplementOnly; delete r._archived; }
   return out;
 }
 
@@ -492,3 +516,36 @@ export function planImport({ vehicles = [], locations = [] }, rows, now = nowIso
   }
   return { vehicles: changed, moves, locations: locs, addedLocations, summary: { added, updated, unchanged, noLocation } };
 }
+
+// ------------------------------------------------------------ photo import
+// Photos are matched to vehicles by the New ID in their folder or file name
+// (e.g. "Hot Springs/V174669/IMG_7719.jpeg"). T and TR mean the same truck
+// ("T148702" folder = "TR148702" vehicle).
+const ID_IN_TEXT = /(?:^|[^A-Z0-9])((TL|BT|TR|T|V|C)(\d{5,}))(?![0-9])/g;
+const familyOf = (prefix) => (prefix === 'TR' ? 'T' : prefix);
+
+function idKey(id) {
+  const m = /^(TL|BT|TR|T|V|C)(\d{5,})$/.exec(String(id || '').toUpperCase().replace(/^NEW\s+/, '').trim());
+  return m ? familyOf(m[1]) + m[2] : '';
+}
+
+export function matchPhotoToVehicle(path, vehicles) {
+  const keys = new Map();
+  for (const v of vehicles || []) {
+    if (v.deleted) continue;
+    const k = idKey(v.unitId);
+    if (k && !keys.has(k)) keys.set(k, v);
+  }
+  // Look at the deepest folder first (the vehicle folder), then the file name.
+  const parts = String(path || '').toUpperCase().split(/[\\/]+/).filter(Boolean).reverse();
+  const order = parts.length > 1 ? parts.slice(1).concat(parts[0]) : parts;
+  for (const part of order) {
+    for (const m of part.matchAll(ID_IN_TEXT)) {
+      const v = keys.get(familyOf(m[2]) + m[3]);
+      if (v) return v;
+    }
+  }
+  return null;
+}
+
+export const isImageName = (name) => /\.(jpe?g|png|webp|heic|heif|gif|bmp)$/i.test(String(name || '')) && !/(^|\/)(__MACOSX|\._)/.test(String(name || ''));

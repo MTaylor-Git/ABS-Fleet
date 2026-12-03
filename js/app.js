@@ -8,18 +8,19 @@ import * as excel from './excel.js';
 import {
   TYPES, typeById, STATUSES, SERVICE_CATEGORIES, FIELDS, uid, nowIso, isoDate,
   fmtDate, fmtMonth, fmtMiles, fmtMoney, suggestUnitId, displayName, vehicleAlerts,
-  parseNumberLoose, planImport, normVin, slug
+  parseNumberLoose, planImport, normVin, slug, ARCHIVED, isArchived, matchPhotoToVehicle, isImageName
 } from './model.js';
+import { readZip } from './zip.js';
 import { vehicleSvg, icon } from './icons.js';
 
-const APP_VERSION = '1.3.1';
+const APP_VERSION = '1.4.0';
 const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const FIELD = Object.fromEntries(FIELDS.map((f) => [f.key, f]));
 const GROUPS = [
   { title: 'Vehicle', keys: ['type', 'unitId', 'oldId', 'year', 'makeModel', 'vin', 'tag', 'regExp'] },
-  { title: 'Assignment', keys: ['location', 'status', 'driver', 'decal', 'decalCompleted', 'samsara'] },
+  { title: 'Assignment', keys: ['location', 'status', 'soldDate', 'driver', 'decal', 'decalCompleted', 'samsara'] },
   { title: 'Mileage & Service', keys: ['mileage', 'mileageUpdated', 'inspectionDue', 'nextServiceDate', 'nextServiceMiles'] }
 ];
 
@@ -200,13 +201,16 @@ function lotHtml(loc, list, all) {
     : '<div class="lot-empty">' + (all.length ? 'No vehicles match the filter.' : (loc.id ? 'Drag a vehicle here, or add one.' : '')) + '</div>';
   return '<section class="lot" ' + (loc.id ? 'data-drop="' + esc(loc.id) + '"' : '') + ' aria-label="' + esc(loc.name) + '">' +
     '<header class="lot-head"><div class="lot-title"><h2>' + esc(loc.name) + '</h2><span class="count">' + all.length + '</span></div>' +
-    (loc.id ? '<button type="button" class="btn small ghost" data-act="add-here" data-loc="' + esc(loc.id) + '">' + icon('plus') + 'Add</button>' : '') +
+    (loc.id ? '<div class="row-wrap"><button type="button" class="btn small ghost" data-act="mileage" data-loc="' + esc(loc.id) + '" title="Update mileage for this location">' + icon('edit') + 'Mileage</button>' +
+      '<button type="button" class="btn small ghost" data-act="add-here" data-loc="' + esc(loc.id) + '">' + icon('plus') + 'Add</button></div>' : '') +
     '<div class="lot-mix">' + esc(mix || 'No vehicles yet') + '</div></header>' +
     '<div class="lot-body">' + body + '</div></section>';
 }
 
 function renderBoard() {
-  const vehicles = store.live('vehicles');
+  const everything = store.live('vehicles');
+  const vehicles = everything.filter((v) => !isArchived(v));
+  const archivedN = everything.length - vehicles.length;
   // Type chips with counts.
   $('#typeChips').innerHTML = [{ id: 'all', plural: 'All' }].concat(TYPES).map((t) => {
     const n = t.id === 'all' ? vehicles.length : vehicles.filter((v) => v.type === t.id).length;
@@ -217,7 +221,8 @@ function renderBoard() {
   const attnN = vehicles.filter((v) => vehicleAlerts(v).length).length;
   $('#toggleChips').innerHTML =
     '<button type="button" class="chip warn' + (filter.shop ? ' on' : '') + '" data-toggle="shop">' + icon('wrench') + 'In Shop <b>' + shopN + '</b></button>' +
-    '<button type="button" class="chip bad' + (filter.attention ? ' on' : '') + '" data-toggle="attention">' + icon('alert') + 'Reminders <b>' + attnN + '</b></button>';
+    '<button type="button" class="chip bad' + (filter.attention ? ' on' : '') + '" data-toggle="attention">' + icon('alert') + 'Reminders <b>' + attnN + '</b></button>' +
+    '<button type="button" class="chip" data-open="archive">' + icon('history') + 'Archive <b>' + archivedN + '</b></button>';
 
   const locs = store.locations();
   const known = new Set(locs.map((l) => l.id));
@@ -228,8 +233,8 @@ function renderBoard() {
   const orphans = vehicles.filter((v) => !known.has(v.location));
   if (orphans.length) lots.push(lotHtml({ id: '', name: 'Unassigned' }, orphans.filter(matches).sort(cmp), orphans));
   $('#board').innerHTML = lots.join('');
-  $('#board').classList.toggle('empty-fleet', !vehicles.length);
-  $('#emptyFleet').hidden = !!vehicles.length;
+  $('#board').classList.toggle('empty-fleet', !everything.length);
+  $('#emptyFleet').hidden = !!everything.length;
 }
 const cmp = (a, b) => String(a.unitId || a.oldId || '').localeCompare(String(b.unitId || b.oldId || ''), 'en', { numeric: true });
 
@@ -349,6 +354,8 @@ function setupDrag() {
     if (tile) return openVehicle(tile.dataset.id);
     const add = e.target.closest('[data-act="add-here"]');
     if (add) newVehicle(add.dataset.loc);
+    const mil = e.target.closest('[data-act="mileage"]');
+    if (mil) openSheet({ kind: 'mileage', loc: mil.dataset.loc });
   });
 }
 
@@ -371,6 +378,9 @@ function renderSheet() {
   else if (sheet.kind === 'settings') d.innerHTML = settingsHtml();
   else if (sheet.kind === 'export') d.innerHTML = exportHtml();
   else if (sheet.kind === 'import') d.innerHTML = importHtml();
+  else if (sheet.kind === 'archive') d.innerHTML = archiveHtml();
+  else if (sheet.kind === 'mileage') d.innerHTML = mileageHtml();
+  else if (sheet.kind === 'photos') d.innerHTML = photoImportHtml();
   hydratePhotos(d);
   if (sheet.keepScroll) { const b = $('.sheet-body', d); if (b) b.scrollTop = scroll; sheet.keepScroll = false; }
   if (sheet.kind === 'vehicle' && (sheet.mode === 'edit' || sheet.mode === 'new')) wireVehicleForm();
@@ -430,9 +440,11 @@ function valueHtml(f, v) {
 }
 
 function detailsHtml(v) {
-  const alerts = vehicleAlerts(v);
+  const alerts = isArchived(v) ? [] : vehicleAlerts(v);
   const locs = store.locations();
-  return (alerts.length ? '<ul class="alert-list">' + alerts.map((a) => '<li class="' + a.level + '">' + icon('alert') + esc(a.text) + '</li>').join('') + '</ul>' : '') +
+  return (isArchived(v) ? '<div class="archived-note">' + icon('history') + '<div><b>In the Archive</b><small>' + esc(ARCHIVED + (v.soldDate ? ' on ' + fmtDate(v.soldDate) : '')) + '. It is not on the board.</small></div>' +
+      '<button type="button" class="btn small" data-act="unarchive">Return to fleet</button></div>' : '') +
+    (alerts.length ? '<ul class="alert-list">' + alerts.map((a) => '<li class="' + a.level + '">' + icon('alert') + esc(a.text) + '</li>').join('') + '</ul>' : '') +
     '<div class="move-row"><span class="label">Location</span><div class="seg">' +
     locs.map((l) => '<button type="button" class="seg-btn' + (l.id === v.location ? ' on' : '') + '" data-act="move-to" data-loc="' + esc(l.id) + '">' + esc(l.name) + '</button>').join('') +
     '</div></div>' +
@@ -518,6 +530,7 @@ async function saveVehicleForm(form) {
     else if (f.key === 'unitId') x = x.toUpperCase();
     out[f.key] = x;
   }
+  if (out.status === ARCHIVED && !out.soldDate) out.soldDate = isoDate();
   if (!out.unitId && !out.vin && !out.makeModel) { toast('Enter at least a New ID, VIN or Make & Model.', { error: true }); return; }
   const others = store.live('vehicles').filter((v) => v.id !== sheet.id);
   if (out.vin && others.some((v) => normVin(v.vin) === out.vin)) {
@@ -537,7 +550,7 @@ async function saveVehicleForm(form) {
   if (before.location !== next.location) await store.save('moves', { id: uid(), vehicleId: next.id, from: before.location, to: next.location, at: nowIso(), note: 'Changed in details' });
   sheet.mode = 'view'; sheet.draft = null;
   renderBoard(); renderSheet();
-  toast('Saved');
+  toast(!isArchived(before) && isArchived(next) ? displayName(next) + ' moved to the Archive' : 'Saved');
 }
 
 // -------------------------------------------------------- service records
@@ -767,6 +780,8 @@ function settingsHtml() {
     '<section class="card"><h3>' + icon('download') + 'Data</h3>' +
     '<p class="small">Bring in the vehicle list: pick the <b>ABS Vehicle list</b> Excel file (one sheet per location) or a workbook exported from this app. Vehicles are matched by VIN, then New ID; a blank cell never erases what is already here.</p>' +
     '<div class="row-wrap"><button type="button" class="btn" data-act="import">' + icon('upload') + 'Import from Excel</button>' +
+    '<button type="button" class="btn" data-act="photos-zip">' + icon('image') + 'Import photos (ZIP)</button>' +
+    '<button type="button" class="btn ghost" data-act="photos-folder">' + icon('image') + 'Import photos (folder)</button>' +
     '<button type="button" class="btn" data-act="export">' + icon('download') + 'Export to Excel</button>' +
     '<button type="button" class="btn ghost" data-act="backup">Download backup (.json)</button></div></section>' +
 
@@ -866,6 +881,172 @@ async function doImport() {
   toast('Imported: ' + plan.summary.added + ' new, ' + plan.summary.updated + ' updated');
 }
 
+// ------------------------------------------------------------ archive
+// Sold / retired vehicles: off the board, listed here, newest sale first.
+
+function archiveHtml() {
+  const list = store.live('vehicles').filter(isArchived)
+    .sort((a, b) => String(b.soldDate || '').localeCompare(String(a.soldDate || '')) || cmp(a, b));
+  const body = list.length
+    ? '<ul class="arch-list">' + list.map((v) => '<li><button type="button" class="arch-row" data-act="open-vehicle" data-id="' + v.id + '">' +
+        '<span class="arch-art">' + vehicleSvg(v.type) + '</span>' +
+        '<span class="arch-main"><b>' + esc(displayName(v)) + '</b><span>' + esc([v.year, v.makeModel].filter(Boolean).join(' ')) + '</span>' +
+        (v.notes ? '<small>' + esc(v.notes.split('\n')[0]) + '</small>' : '') + '</span>' +
+        '<span class="arch-side">' + esc(v.soldDate ? fmtDate(v.soldDate) : 'No date') + '<small>' + esc(store.locationName(v.location)) + '</small></span>' +
+        '</button></li>').join('') + '</ul>'
+    : '<div class="empty-note">' + icon('history', 'i big') + '<p>No sold or retired vehicles yet.</p><p class="muted">Set a vehicle\'s Status to <b>' + ARCHIVED + '</b> and it moves here. Importing the master list also brings in its Sold-Decommissioned sheet.</p></div>';
+  return '<div class="sheet-inner">' + head({ title: 'Archive', sub: list.length + ' sold / retired vehicle' + (list.length === 1 ? '' : 's') }) +
+    '<div class="sheet-body">' + body + '</div></div>';
+}
+
+// ------------------------------------------------------------ quick mileage
+// One screen per location: type the new readings, save once.
+
+function mileageHtml() {
+  const locs = store.locations();
+  const loc = sheet.loc || (locs[0] || {}).id;
+  const order = (v) => TYPES.findIndex((t) => t.id === v.type);
+  const list = store.live('vehicles').filter((v) => v.location === loc && !isArchived(v) && v.type !== 'trailer')
+    .sort((a, b) => order(a) - order(b) || cmp(a, b));
+  return '<div class="sheet-inner">' + head({ title: 'Update mileage', sub: store.locationName(loc) + ' · ' + list.length + ' vehicles (trailers left out)' }) +
+    '<div class="sheet-body">' +
+    '<div class="seg">' + locs.map((l) => '<button type="button" class="seg-btn' + (l.id === loc ? ' on' : '') + '" data-act="mileage-loc" data-loc="' + esc(l.id) + '">' + esc(l.name) + '</button>').join('') + '</div>' +
+    '<p class="muted small">Type the new odometer reading for each vehicle you checked; leave the rest blank. Saving sets “Mileage Updated” to today.</p>' +
+    (list.length ? '<form id="mileageForm" class="mileage-form" autocomplete="off"><table class="mileage-table"><thead><tr><th>Vehicle</th><th>Last reading</th><th>New mileage</th></tr></thead><tbody>' +
+      list.map((v) => '<tr><td><b>' + esc(displayName(v)) + '</b><small>' + esc([v.year, v.makeModel].filter(Boolean).join(' ')) + '</small></td>' +
+        '<td>' + (v.mileage ? esc(fmtMiles(v.mileage)) + '<small>' + esc(fmtDate(v.mileageUpdated) || 'no date') + '</small>' : '<span class="muted">—</span>') + '</td>' +
+        '<td><input type="text" inputmode="numeric" name="m-' + v.id + '" aria-label="New mileage for ' + esc(displayName(v)) + '"></td></tr>').join('') +
+      '</tbody></table><div class="row-end sticky-actions"><button type="button" class="btn ghost" data-act="close">Cancel</button><button type="submit" class="btn primary">Save mileage</button></div></form>'
+      : '<p class="muted">No vehicles with an odometer at this location.</p>') +
+    '</div></div>';
+}
+
+async function saveMileage(form) {
+  const today = isoDate();
+  const updates = [], lower = [];
+  for (const el of form.querySelectorAll('input[name^="m-"]')) {
+    const n = parseNumberLoose(el.value);
+    if (n === null || n <= 0) continue;
+    const v = store.byId('vehicles', el.name.slice(2));
+    if (!v) continue;
+    if (v.mileage && n < Number(v.mileage)) lower.push(displayName(v) + ': ' + fmtMiles(v.mileage) + ' → ' + fmtMiles(n));
+    updates.push({ ...v, mileage: n, mileageUpdated: today });
+  }
+  if (!updates.length) { toast('Type at least one new reading.', { error: true }); return; }
+  if (lower.length && !(await confirmBox({ title: 'Lower than before', text: lower.join('\n') + '\nSave anyway?', ok: 'Save' }))) return;
+  await store.saveMany('vehicles', updates);
+  closeSheet(); renderBoard();
+  toast('Mileage updated for ' + updates.length + ' vehicle' + (updates.length === 1 ? '' : 's'));
+}
+
+// ------------------------------------------------------------ photo import
+// A ZIP (or a folder on this computer) with a folder per vehicle New ID, e.g.
+// "Hot Springs/V174669/IMG_7719.jpeg". Each picture is matched to its vehicle,
+// shrunk to 1600 px and added to the vehicle's pictures; the next sync copies
+// them to Drive. Pictures already imported from the same path are skipped.
+
+const IMG_TYPES = { jpg: 'image/jpeg', jpeg: 'image/jpeg', png: 'image/png', webp: 'image/webp', gif: 'image/gif', bmp: 'image/bmp', heic: 'image/heic', heif: 'image/heif' };
+const mimeOf = (name) => IMG_TYPES[(String(name).split('.').pop() || '').toLowerCase()] || '';
+
+async function startPhotoImport(how) {
+  const files = await pickFiles(how === 'zip' ? $('#fileZip') : $('#fileFolder'));
+  if (!files.length) return;
+  openSheet({ kind: 'photos', stage: 'reading', fileName: files.length === 1 ? files[0].name : files.length + ' files' });
+  try {
+    let items = [];
+    if (how === 'zip') {
+      for (const f of files) {
+        const entries = await readZip(f);
+        items = items.concat(entries.filter((e) => isImageName(e.name)).map((e) => ({ path: e.name, size: e.size, date: e.date, blob: () => e.blob(mimeOf(e.name)) })));
+      }
+    } else {
+      items = files.filter((f) => isImageName(f.webkitRelativePath || f.name))
+        .map((f) => ({ path: f.webkitRelativePath || f.name, size: f.size, date: new Date(f.lastModified), blob: async () => f }));
+    }
+    const vehicles = store.live('vehicles');
+    const have = new Set(store.live('photos').filter((p) => p.source).map((p) => p.vehicleId + '|' + p.source));
+    const groups = new Map(), unmatched = [];
+    let dupes = 0;
+    for (const it of items) {
+      const v = matchPhotoToVehicle(it.path, vehicles);
+      if (!v) { unmatched.push(it.path); continue; }
+      if (have.has(v.id + '|' + it.path)) { dupes++; continue; }
+      if (!groups.has(v.id)) groups.set(v.id, { v, items: [] });
+      groups.get(v.id).items.push(it);
+    }
+    sheet = { kind: 'photos', stage: 'preview', fileName: sheet.fileName, total: items.length, groups: [...groups.values()].sort((a, b) => cmp(a.v, b.v)), unmatched, dupes };
+  } catch (e) {
+    sheet = { kind: 'photos', stage: 'error', error: e.message || String(e) };
+  }
+  renderSheet();
+}
+
+function photoImportHtml() {
+  const s = sheet;
+  let body;
+  if (s.stage === 'reading') body = '<p class="muted">Reading ' + esc(s.fileName) + '…</p>';
+  else if (s.stage === 'error') body = '<p class="error-text">' + esc(s.error) + '</p>';
+  else if (s.stage === 'working') body = '<p>Shrinking and saving pictures… <b id="phCount">0</b> of ' + s.todo + '</p><progress id="phProgress" max="' + s.todo + '" value="0"></progress><p class="muted small">Keep this screen open. Large phone photos take a moment each.</p>';
+  else if (s.stage === 'done') body = '<p><b>' + s.done + '</b> picture' + (s.done === 1 ? '' : 's') + ' added to ' + s.vehicles + ' vehicle' + (s.vehicles === 1 ? '' : 's') + '.' +
+    (s.failed.length ? ' ' + s.failed.length + ' could not be read:</p><ul class="bullets small">' + s.failed.slice(0, 20).map((f) => '<li>' + esc(f) + '</li>').join('') + '</ul>' : '</p>') +
+    '<p class="muted small">' + (drive.isConnected() ? 'They are being copied to Google Drive (ABS Fleet / Photos) now; other devices get them on their next sync.' : 'Connect Google Drive in Settings to copy them to Drive and your other devices.') + '</p>' +
+    '<div class="row-end"><button type="button" class="btn primary" data-act="close">Done</button></div>';
+  else {
+    const n = s.groups.reduce((t, g) => t + g.items.length, 0);
+    const folders = [...new Set(s.unmatched.map((p) => p.split('/').slice(0, -1).join('/') || p))];
+    body = '<p>Found <b>' + s.total + '</b> picture' + (s.total === 1 ? '' : 's') + ' in ' + esc(s.fileName) + '.</p><ul class="bullets">' +
+      '<li><b>' + n + '</b> match <b>' + s.groups.length + '</b> vehicle' + (s.groups.length === 1 ? '' : 's') + '</li>' +
+      (s.dupes ? '<li>' + s.dupes + ' already imported (skipped)</li>' : '') +
+      (s.unmatched.length ? '<li>' + s.unmatched.length + ' in folders that match no vehicle (skipped)</li>' : '') + '</ul>' +
+      (s.groups.length ? '<div class="preview"><table><thead><tr><th>Vehicle</th><th>Make & Model</th><th>Pictures</th></tr></thead><tbody>' +
+        s.groups.map((g) => '<tr><td>' + esc(displayName(g.v)) + (isArchived(g.v) ? ' <small class="muted">(Archive)</small>' : '') + '</td><td>' + esc([g.v.year, g.v.makeModel].filter(Boolean).join(' ')) + '</td><td>' + g.items.length + '</td></tr>').join('') +
+        '</tbody></table></div>' : '') +
+      (folders.length ? '<details><summary>Folders with no matching vehicle (' + folders.length + ')</summary><ul class="bullets small">' + folders.slice(0, 40).map((f) => '<li>' + esc(f) + '</li>').join('') + '</ul></details>' : '') +
+      '<div class="row-end sticky-actions"><button type="button" class="btn ghost" data-act="close">Cancel</button><button type="button" class="btn primary" data-act="do-photos"' + (n ? '' : ' disabled') + '>Import ' + n + ' picture' + (n === 1 ? '' : 's') + '</button></div>';
+  }
+  return '<div class="sheet-inner">' + head({ title: 'Import photos' }) + '<div class="sheet-body">' + body + '</div></div>';
+}
+
+// Keep a JPEG that is already small; otherwise shrink to 1600 px.
+async function processImport(blob) {
+  const bmp = await loadBitmap(blob);
+  try {
+    const small = (blob.type === 'image/jpeg') && Math.max(bmp.width, bmp.height) <= 1600 && blob.size <= 700000;
+    return { full: small ? blob : await resize(bmp, 1600, 0.82), thumb: await resize(bmp, 360, 0.72) };
+  } finally { if (bmp.close) bmp.close(); }
+}
+
+async function doPhotoImport() {
+  const groups = sheet.groups;
+  const todo = groups.reduce((t, g) => t + g.items.length, 0);
+  sheet = { kind: 'photos', stage: 'working', todo };
+  renderSheet();
+  let done = 0, i = 0, batch = [];
+  const failed = [], touched = new Set();
+  for (const g of groups) {
+    for (const it of g.items) {
+      i++;
+      try {
+        const b = await processImport(await it.blob());
+        const p = { id: uid(), vehicleId: g.v.id, kind: 'vehicle', caption: '', takenAt: (it.date && !isNaN(it.date) ? it.date : new Date()).toISOString(), source: it.path };
+        await store.putBlob(p.id, b);
+        batch.push(p); done++; touched.add(g.v.id);
+        if (batch.length >= 10) { await store.saveMany('photos', batch, { quiet: true }); batch = []; }
+      } catch (e) {
+        failed.push(it.path + (/heic|heif/i.test(it.path) ? ' (HEIC: this browser cannot read it)' : ''));
+      }
+      const c = $('#phCount'), pr = $('#phProgress');
+      if (c) c.textContent = String(i);
+      if (pr) pr.value = i;
+    }
+  }
+  if (batch.length) await store.saveMany('photos', batch, { quiet: true });
+  sync.schedule(500);
+  sheet = { kind: 'photos', stage: 'done', done, failed, vehicles: touched.size };
+  renderSheet();
+  renderBoard();
+}
+
 // ------------------------------------------------------------ dialog clicks
 
 async function onSheetClick(e) {
@@ -944,6 +1125,15 @@ async function onSheetClick(e) {
       renderBoard(); renderSheet();
       break;
     case 'import': startImport(); break;
+    case 'photos-zip': startPhotoImport('zip'); break;
+    case 'photos-folder': startPhotoImport('folder'); break;
+    case 'do-photos': doPhotoImport(); break;
+    case 'open-vehicle': openVehicle(b.dataset.id); break;
+    case 'mileage-loc': sheet.loc = b.dataset.loc; renderSheet(); break;
+    case 'unarchive':
+      await store.save('vehicles', { ...v, status: 'Active', soldDate: '' });
+      renderBoard(); renderSheet(); toast(displayName(v) + ' is back on the board at ' + store.locationName(v.location));
+      break;
     case 'do-import': doImport(); break;
     case 'export': openSheet({ kind: 'export' }); break;
     case 'export-download': runExport('download'); break;
@@ -976,7 +1166,10 @@ async function main() {
 
   $('#q').addEventListener('input', (e) => { filter.q = e.target.value; renderBoard(); });
   $('#typeChips').addEventListener('click', (e) => { const c = e.target.closest('[data-type]'); if (c) { filter.type = c.dataset.type; renderBoard(); } });
-  $('#toggleChips').addEventListener('click', (e) => { const c = e.target.closest('[data-toggle]'); if (c) { filter[c.dataset.toggle] = !filter[c.dataset.toggle]; renderBoard(); } });
+  $('#toggleChips').addEventListener('click', (e) => {
+    if (e.target.closest('[data-open="archive"]')) { openSheet({ kind: 'archive' }); return; }
+    const c = e.target.closest('[data-toggle]'); if (c) { filter[c.dataset.toggle] = !filter[c.dataset.toggle]; renderBoard(); }
+  });
   $('#addBtn').addEventListener('click', () => newVehicle());
   $('#emptyAdd').addEventListener('click', () => newVehicle());
   $('#emptyImport').addEventListener('click', () => startImport());
@@ -986,7 +1179,10 @@ async function main() {
   const dlg = $('#sheet');
   dlg.addEventListener('click', onSheetClick);
   dlg.addEventListener('change', onSheetChange);
-  dlg.addEventListener('submit', (e) => { if (e.target.id === 'svcForm') { e.preventDefault(); saveService(); } });
+  dlg.addEventListener('submit', (e) => {
+    if (e.target.id === 'svcForm') { e.preventDefault(); saveService(); }
+    if (e.target.id === 'mileageForm') { e.preventDefault(); saveMileage(e.target); }
+  });
   dlg.addEventListener('close', () => { sheet = null; });
   setupDrag();
 
