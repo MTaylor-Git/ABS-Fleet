@@ -1,7 +1,7 @@
 // Service worker: keeps the app working offline. Network first for the app's
 // own files (so a new version shows as soon as it is online), the saved copy
 // when offline. Google sign-in and Drive calls are never cached.
-const CACHE = 'abs-fleet-v7';
+const CACHE = 'abs-fleet-v8';
 const SHELL = [
   './', 'index.html', 'config.js', 'manifest.webmanifest', 'css/app.css',
   'js/app.js', 'js/model.js', 'js/db.js', 'js/store.js', 'js/drive.js', 'js/sync.js', 'js/excel.js', 'js/icons.js', 'js/zip.js',
@@ -27,8 +27,14 @@ self.addEventListener('fetch', (e) => {
     e.respondWith(caches.match(req).then((hit) => hit || fetch(req).then((res) => { const copy = res.clone(); caches.open(CACHE).then((c) => c.put(req, copy)); return res; })));
     return;
   }
+  // Always ask the server whether a file changed (cheap: an unchanged file
+  // answers 304), instead of trusting the browser's 10-minute HTTP cache, so
+  // a new version shows on the next open.
+  const fresh = req.mode === 'navigate'
+    ? fetch(req.url, { cache: 'no-cache', credentials: 'same-origin' })
+    : fetch(new Request(req, { cache: 'no-cache' }));
   e.respondWith(
-    fetch(req).then((res) => {
+    fresh.then((res) => {
       if (res.ok) { const copy = res.clone(); caches.open(CACHE).then((c) => c.put(req, copy)); }
       return res;
     }).catch(() => caches.match(req, { ignoreSearch: true }).then((hit) => hit || (req.mode === 'navigate' ? caches.match('index.html') : Response.error())))
