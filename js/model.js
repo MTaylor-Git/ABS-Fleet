@@ -481,10 +481,11 @@ export function planImport({ vehicles = [], locations = [] }, rows, now = nowIso
   const live = vehicles.filter((v) => !v.deleted);
   const locs = locations.map((l) => ({ ...l }));
   const addedLocations = [];
-  const locId = (name) => {
+  const locId = (name, create = true) => {
     if (!name) return null;
     const n = name.trim().toLowerCase();
     let l = locs.find((x) => x.name.toLowerCase() === n || x.id === slug(name));
+    if (!l && !create) return null;
     if (!l) { l = { id: slug(name), name: name.trim() }; locs.push(l); addedLocations.push(l.name); }
     return l.id;
   };
@@ -492,13 +493,20 @@ export function planImport({ vehicles = [], locations = [] }, rows, now = nowIso
   let added = 0, updated = 0, unchanged = 0, noLocation = 0;
   for (const r of rows) {
     const target = (r.vin && live.find((v) => normVin(v.vin) === r.vin)) || (r.unitId && live.find((v) => String(v.unitId || '').toUpperCase() === r.unitId));
-    const loc = locId(r._location);
+    // A sold vehicle never adds a lot to the board: an unknown location goes in its notes.
+    const archived = r.status === ARCHIVED;
+    const loc = locId(r._location, !archived);
     if (!target) {
       const v = { id: uid(), createdAt: now, updatedAt: now, status: 'Active' };
       for (const k of IMPORT_KEYS) if (!blank(r[k])) v[k] = r[k];
       if (!v.unitId) v.unitId = suggestUnitId(v.type, v.year, v.vin);
-      v.location = loc || (locs[0] && locs[0].id);
-      if (!loc) noLocation++;
+      if (archived) {
+        v.location = loc || '';
+        if (!loc && r._location) v.notes = 'Location: ' + r._location.trim() + (v.notes ? '\n' + v.notes : '');
+      } else {
+        v.location = loc || (locs[0] && locs[0].id);
+        if (!loc) noLocation++;
+      }
       changed.push(v); added++;
       continue;
     }
