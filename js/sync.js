@@ -1,10 +1,11 @@
 // Two-way sync with Google Drive (My Drive / ABS Fleet):
 //   fleet-data.json   every vehicle, service record, move and photo record
 //   Photos/           one JPEG per photo (vehicle pictures and receipts)
+//   Documents/        recall letters, registrations, titles... (PDF or picture)
 //   Exports/          Excel workbooks saved from the Export button
 // Each sync: download fleet-data.json, merge it with this device's copy (newest
 // change of each record wins), save the result here and upload it if anything
-// changed; then upload new photos and trash deleted ones.
+// changed; then upload new photos and documents and trash deleted ones.
 import * as drive from './drive.js';
 import * as store from './store.js';
 import { mergeData, signature, isoDate } from './model.js';
@@ -44,6 +45,13 @@ export function photoFileName(p) {
   return safeName(parts.filter(Boolean).join(' - ')) + ' - ' + p.id.slice(0, 6) + '.jpg';
 }
 
+export function docFileName(d) {
+  const v = store.byId('vehicles', d.vehicleId) || {};
+  const ext = (/\.([a-z0-9]{2,5})$/i.exec(d.fileName || '') || [])[1] || (d.mimeType === 'application/pdf' ? 'pdf' : 'jpg');
+  const parts = [v.unitId || v.makeModel || 'Vehicle', d.docType || 'Document', d.title, (d.issued || d.createdAt || '').slice(0, 10)];
+  return safeName(parts.filter(Boolean).join(' - ')) + ' - ' + d.id.slice(0, 6) + '.' + ext.toLowerCase();
+}
+
 // Photos go up in small batches, and fleet-data.json is saved before the first
 // batch and after each one, so other devices see the records (and every photo
 // uploaded so far) even if a long upload is cut short. The next sync resumes.
@@ -78,17 +86,40 @@ export function syncNow() {
     // 1. Records first.
     await pushData(folders);
 
-    // 2. New photos up, in batches, saving the records after each batch.
-    const pending = store.data.photos.filter((p) => !p.deleted && !p.driveId).map((p) => p.id);
+    // 2. Pictures and documents restored from "Recently deleted": out of
+    // Drive's trash (or uploaded again if Drive already emptied it).
+    let restored = 0;
+    for (const c of ['photos', 'documents']) {
+      for (const r of store.data[c].filter((x) => !x.deleted && x.driveRestore)) {
+        const next = { ...r, driveRestore: false };
+        if (r.driveId) {
+          try { await drive.untrashFile(r.driveId); } catch (e) {
+            if (e instanceof drive.AuthError) throw e;
+            if (e.status === 404) next.driveId = '';
+            else continue;
+          }
+        }
+        await store.save(c, next, { quiet: true });
+        restored++;
+      }
+    }
+    if (restored) await pushData(folders);
+
+    // 3. New pictures and documents up, in batches, saving the records after each batch.
+    const pending = [];
+    for (const c of ['photos', 'documents']) for (const r of store.data[c]) if (!r.deleted && !r.driveId) pending.push([c, r.id]);
     let sent = 0, failed = 0, lastError = '';
     for (let i = 0; i < pending.length; i++) {
-      const p = store.byId('photos', pending[i]);
-      if (p && !p.deleted && !p.driveId) {
-        const b = await store.getBlob(p.id);
+      const [c, id] = pending[i];
+      const r = store.byId(c, id);
+      if (r && !r.deleted && !r.driveId) {
+        const b = await store.getBlob(r.id);
         if (b && b.full) {
           try {
-            const f = await drive.uploadFile({ name: photoFileName(p), mimeType: 'image/jpeg', blob: b.full, parentId: folders.photos, role: 'photo', props: { photoId: p.id } });
-            await store.save('photos', { ...store.byId('photos', p.id), driveId: f.id }, { quiet: true });
+            const f = c === 'photos'
+              ? await drive.uploadFile({ name: photoFileName(r), mimeType: 'image/jpeg', blob: b.full, parentId: folders.photos, role: 'photo', props: { photoId: r.id } })
+              : await drive.uploadFile({ name: docFileName(r), mimeType: r.mimeType || b.full.type || 'application/octet-stream', blob: b.full, parentId: folders.documents, role: 'document', props: { documentId: r.id } });
+            await store.save(c, { ...store.byId(c, r.id), driveId: f.id }, { quiet: true });
             sent++;
           } catch (e) {
             if (e instanceof drive.AuthError) { if (sent) await pushData(folders).catch(() => {}); throw e; }
@@ -96,7 +127,7 @@ export function syncNow() {
           }
         }
       }
-      status.progress = 'Uploading photos ' + (i + 1) + ' of ' + pending.length;
+      status.progress = 'Uploading files ' + (i + 1) + ' of ' + pending.length;
       set('syncing');
       if (sent && ((i + 1) % BATCH === 0 || i === pending.length - 1)) {
         if (!drive.tokenValid()) throw new drive.AuthError();
@@ -104,20 +135,22 @@ export function syncNow() {
       }
     }
 
-    // 3. Deleted photos to Drive's trash.
+    // 4. Deleted pictures and documents to Drive's trash.
     let trashed = 0;
-    for (const p of store.data.photos.slice()) {
-      if (!p.deleted || !p.driveId || p.driveTrashed) continue;
-      try { await drive.trashFile(p.driveId); } catch (e) { if (e instanceof drive.AuthError) throw e; if (e.status !== 404) continue; }
-      await store.save('photos', { ...p, driveTrashed: true }, { quiet: true });
-      trashed++;
+    for (const c of ['photos', 'documents']) {
+      for (const r of store.data[c].slice()) {
+        if (!r.deleted || !r.driveId || r.driveTrashed) continue;
+        try { await drive.trashFile(r.driveId); } catch (e) { if (e instanceof drive.AuthError) throw e; if (e.status !== 404) continue; }
+        await store.save(c, { ...r, driveTrashed: true }, { quiet: true });
+        trashed++;
+      }
     }
     if (trashed) await pushData(folders);
 
     status.progress = '';
     status.lastSync = new Date().toISOString();
     await store.setSetting('lastSync', status.lastSync);
-    if (failed) set('error', failed + ' photo' + (failed === 1 ? '' : 's') + ' could not be uploaded (' + lastError + '). They will be tried again on the next sync.');
+    if (failed) set('error', failed + ' file' + (failed === 1 ? '' : 's') + ' could not be uploaded (' + lastError + '). They will be tried again on the next sync.');
     else set('done');
   })().catch((e) => {
     status.progress = '';

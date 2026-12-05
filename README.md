@@ -14,8 +14,33 @@ Fleet records for Arkansas Beverage Sales: one app for the desktop and the phone
 - **Camera.** Under **Service**, add a record (date, mileage, category, shop, cost, invoice #) and
   tap **Take picture** to photograph the receipt. Under **Photos**, take pictures of the vehicle.
   Pictures are shrunk to about 250 KB each.
-- **Reminders.** A red or amber dot on a tile means the registration has expired or is due, or a
-  DOT inspection or service is due. The **Reminders** and **In Shop** chips filter the board.
+- **At a glance.** A strip above the board counts vehicles **In shop**, **Overdue**, **Registrations**
+  due this month and **Spent** this month. Tap one to filter the board. A colored band on the left
+  of each tile shows its state: red overdue, blue in the shop, amber due soon.
+- **Table view.** The button next to the search box switches the board to a table that sorts by any
+  column (mileage, registration, location...). Handy on a computer.
+- **Reminders.** A red or amber dot on a tile means the registration has expired or is due, a DOT
+  inspection or service is due, a recall is open, or a document (insurance card, registration...)
+  expires within 30 days. The **Reminders** chip filters the board.
+- **Documents.** Each vehicle has a **Documents** tab for recall letters, registration, title,
+  insurance and warranty papers: PDFs, or pictures taken with the camera. Each gets a type, issued
+  and expiration dates, and a recall status (open / closed). A picture in Photos can be moved to
+  Documents from the full-size view.
+- **Data check.** The **Data check** chip lists likely typos and missing basics: VINs whose check
+  digit doesn't match, duplicate VINs or tags, missing tags or registration dates (permanent
+  *PT* trailer tags are exempt), and mileage not updated in 90 days. **OK as is** hides one for good.
+- **Recently deleted.** Deleted vehicles, service records, pictures and documents stay in
+  **Settings → Recently deleted** for 30 days, with who deleted them. **Restore** brings them back
+  (a vehicle comes back with everything deleted with it), on every device.
+- **Samsara mileage.** **Settings → Import Samsara mileage** (or the Mileage screen) takes the CSV or
+  Excel odometer export from Samsara, matches vehicles by VIN, New ID, ID # or tag, and shows the
+  changes before saving. Readings lower than the app's are left unchecked.
+- **QR stickers.** **Settings → Print QR stickers** prints a sticker per vehicle on Avery 5163 / 8163
+  sheets (weatherproof: Avery 5523), 2″ × 4″, 10 per page, and can start partway down a used
+  sheet. The **Scan** button at the top reads a sticker (or the VIN barcode on the door jamb) and
+  opens that vehicle; the phone's own camera app opens it too.
+- **Printable record.** **Print** on a vehicle page makes a one-page sheet (details, reminders,
+  documents, service history, QR code) for the shop or the insurance company.
 - **Archive.** Set a vehicle's Status to *Sold / Retired* and it leaves the board for the **Archive**
   (toolbar chip), keeping its history, pictures and notes. **Return to fleet** brings it back.
   The master list's Sold-Decommissioned sheet imports straight into the Archive.
@@ -42,6 +67,7 @@ Fleet records for Arkansas Beverage Sales: one app for the desktop and the phone
   the other devices pick it up the next time they open or sync. That folder holds:
   - `fleet-data.json`: all the records
   - `Photos/`: one JPEG per picture, named like `V174660 - Receipt - 2026-12-01 - Tires.jpg`
+  - `Documents/`: one file per document, named like `T250002 - Recall - Brake recall - 2026-12-01.pdf`
   - `Exports/`: the workbooks saved from the Export button
 
   If the same vehicle is changed on two devices, the change made last wins.
@@ -106,13 +132,15 @@ the sync button says **Sign in to sync**, tap it.
   same fleet. Someone signing in with a different Google account gets their own, empty fleet. Sharing
   with other people's accounts would need an extra step (Google's file picker), which isn't built yet.
 - Pictures taken on one device download to another the first time you open them there.
-- Deleting a vehicle also deletes its service records and pictures, and the pictures go to the
-  trash in Google Drive.
+- Deleting a vehicle also deletes its service records, pictures and documents, and their files go
+  to the trash in Google Drive. **Restore** (within 30 days) takes them back out.
 - **Settings → Download backup (.json)** saves every record (without pictures) to a file.
 
 ## For developers
-Plain HTML, CSS and JavaScript modules, with no build step and no npm packages. The one library is
-ExcelJS 4.4.0 (MIT), which is checked in under `vendor/` and loaded only when you export or import.
+Plain HTML, CSS and JavaScript modules, with no build step and no npm packages. The libraries are
+checked in under `vendor/` and load only when needed: ExcelJS 4.4.0 (MIT) for export and import,
+qrcode-generator 1.4.4 (MIT) for the stickers, and jsQR 1.4.0 (Apache-2.0) for scanning on phones
+whose browser has no built-in barcode reader (iPhone).
 
 | File | What it does |
 |---|---|
@@ -120,11 +148,12 @@ ExcelJS 4.4.0 (MIT), which is checked in under `vendor/` and loaded only when yo
 | `js/store.js`, `js/db.js` | In-memory data plus IndexedDB on the device |
 | `js/drive.js`, `js/sync.js` | Google sign-in (OAuth token by redirect), Drive calls, two-way sync |
 | `js/excel.js` | Excel export (house style) and import |
+| `js/qr.js`, `js/print.js` | QR codes and the scanner; sticker sheets and the one-page vehicle record |
 | `js/app.js`, `css/app.css`, `js/icons.js` | Screens, drag and drop, camera, vehicle drawings |
 | `sw.js`, `manifest.webmanifest`, `icons/` | Offline support and installing |
 
 ```bash
-npm test        # rules in js/model.js (made-up vehicles only)
+npm test        # rules in js/model.js and the new checks (made-up vehicles only)
 npm start       # http://localhost:8080/ to try it on this computer
 ```
 

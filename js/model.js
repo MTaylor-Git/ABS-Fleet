@@ -11,6 +11,11 @@
 //   moves     { id, vehicleId, from, to, at, note, updatedAt, deleted? }
 //   photos    { id, vehicleId, serviceId?, kind: 'vehicle'|'receipt', caption,
 //               takenAt, driveId?, driveTrashed?, updatedAt, deleted? }
+//   documents { id, vehicleId, docType, title, status ('Open'|'Closed' for a
+//               recall), issued, expires, notes, fileName, mimeType, size,
+//               driveId?, driveTrashed?, createdAt, updatedAt, deleted? }
+// A deleted record also carries deletedAt / deletedBy, and deletedWith (the
+// vehicle or service record it was deleted with) so a restore brings it back.
 //   meta      { locations: [{ id, name }], updatedAt }
 // Each record carries updatedAt (ISO time). Syncing keeps, per id, the copy
 // changed last; a delete is a record with deleted: true so it syncs too.
@@ -215,7 +220,8 @@ export function compareUnit(a, b) {
 // Reminders for one vehicle on a given day: registration month, DOT
 // inspection and service due dates, and service mileage.
 // level 'bad' = past due, 'warn' = due within 30 days / 1,000 miles.
-export function vehicleAlerts(v, today = new Date()) {
+// docs: the vehicle's documents (open recalls, expiring paperwork).
+export function vehicleAlerts(v, today = new Date(), docs = []) {
   const out = [];
   const t = isoDate(today);
   const soon = addDays(t, 30);
@@ -236,12 +242,21 @@ export function vehicleAlerts(v, today = new Date()) {
     if (miles >= next) out.push({ level: 'bad', text: 'Service due at ' + fmtMiles(next) + ' mi' });
     else if (next - miles <= 1000) out.push({ level: 'warn', text: 'Service due in ' + fmtMiles(next - miles) + ' mi' });
   }
+  for (const d of docs || []) {
+    if (!d || d.deleted) continue;
+    if (d.docType === 'Recall' && d.status !== 'Closed') out.push({ level: 'warn', text: 'Open recall: ' + (d.title || 'see Documents') });
+    else if (d.expires) {
+      const what = d.docType && d.docType !== 'Other' ? d.docType : d.title || 'Document';
+      if (d.expires < t) out.push({ level: 'bad', text: what + ' expired ' + fmtDate(d.expires) });
+      else if (d.expires <= soon) out.push({ level: 'warn', text: what + ' expires ' + fmtDate(d.expires) });
+    }
+  }
   return out;
 }
 
 // --------------------------------------------------------------- syncing
 
-export const COLLECTIONS = ['vehicles', 'services', 'moves', 'photos'];
+export const COLLECTIONS = ['vehicles', 'services', 'moves', 'photos', 'documents'];
 
 const newer = (a, b) => String(a && a.updatedAt || '') > String(b && b.updatedAt || '');
 
@@ -557,3 +572,166 @@ export function matchPhotoToVehicle(path, vehicles) {
 }
 
 export const isImageName = (name) => /\.(jpe?g|png|webp|heic|heif|gif|bmp)$/i.test(String(name || '')) && !/(^|\/)(__MACOSX|\._)/.test(String(name || ''));
+
+// ---------------------------------------------------------- data quality
+// The "Data check" list: likely typos and missing basics, so the fleet list
+// stays trustworthy. A check can be marked "OK as is" per vehicle (dqIgnore).
+
+const VIN_VALUES = { A: 1, B: 2, C: 3, D: 4, E: 5, F: 6, G: 7, H: 8, J: 1, K: 2, L: 3, M: 4, N: 5, P: 7, R: 9, S: 2, T: 3, U: 4, V: 5, W: 6, X: 7, Y: 8, Z: 9 };
+const VIN_WEIGHTS = [8, 7, 6, 5, 4, 3, 2, 10, 0, 9, 8, 7, 6, 5, 4, 3, 2];
+
+// North American VINs (1981 on): 17 characters, no I, O or Q, and the 9th is
+// a check digit computed from the others, which catches most typos.
+export function vinCheck(vin, year) {
+  const v = normVin(vin);
+  if (!v) return { ok: false, code: 'vin-missing', text: 'No VIN' };
+  if (year && Number(year) < 1981) return { ok: true };
+  if (v.length !== 17) return { ok: false, code: 'vin-bad', text: 'VIN has ' + v.length + ' characters (should be 17)' };
+  if (/[IOQ]/.test(v)) return { ok: false, code: 'vin-bad', text: 'VIN contains I, O or Q (never used in a VIN: probably 1 or 0)' };
+  let sum = 0;
+  for (let i = 0; i < 17; i++) {
+    const c = v[i];
+    sum += (/\d/.test(c) ? Number(c) : VIN_VALUES[c]) * VIN_WEIGHTS[i];
+  }
+  const check = sum % 11 === 10 ? 'X' : String(sum % 11);
+  if (v[8] !== check) return { ok: false, code: 'vin-bad', text: 'VIN check digit doesn\'t match (probably a typo)' };
+  return { ok: true };
+}
+
+export const DQ_CHECKS = {
+  'vin-missing': 'No VIN',
+  'vin-bad': 'VIN looks wrong',
+  'dup-vin': 'Same VIN as another vehicle',
+  'dup-tag': 'Same tag as another vehicle',
+  'tag-missing': 'No tag',
+  'reg-missing': 'No registration date',
+  'mileage-stale': 'Mileage not updated in 90 days'
+};
+
+const normTag = (t) => String(t || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+
+// Issues for every vehicle on the board (sold / retired ones are left out).
+export function dataIssues(vehicles, today = new Date()) {
+  const list = (vehicles || []).filter((v) => v && !v.deleted && !isArchived(v));
+  const byVin = new Map(), byTag = new Map();
+  for (const v of list) {
+    const n = normVin(v.vin), t = normTag(v.tag);
+    if (n) byVin.set(n, (byVin.get(n) || []).concat(v));
+    if (t) byTag.set(t, (byTag.get(t) || []).concat(v));
+  }
+  const cutoff = addDays(isoDate(today), -90);
+  const out = [];
+  for (const v of list) {
+    const skip = new Set(v.dqIgnore || []);
+    const add = (code, text, level = 'warn') => { if (!skip.has(code)) out.push({ vehicleId: v.id, code, level, text }); };
+    const vc = vinCheck(v.vin, v.year);
+    if (!vc.ok) add(vc.code, vc.text, vc.code === 'vin-bad' ? 'bad' : 'warn');
+    const n = normVin(v.vin), t = normTag(v.tag);
+    if (n && byVin.get(n).length > 1) add('dup-vin', 'Same VIN as ' + byVin.get(n).filter((x) => x !== v).map(displayName).join(', '), 'bad');
+    if (t && byTag.get(t).length > 1) add('dup-tag', 'Same tag as ' + byTag.get(t).filter((x) => x !== v).map(displayName).join(', '));
+    if (!t) add('tag-missing', 'No tag');
+    // Arkansas permanent trailer tags (PT…) never expire.
+    if (!v.regExp && !(v.type === 'trailer' && /^PT/.test(t))) add('reg-missing', 'No registration date');
+    if (v.type !== 'trailer') {
+      if (!v.mileage) add('mileage-stale', 'No mileage recorded');
+      else if (!v.mileageUpdated || v.mileageUpdated < cutoff) add('mileage-stale', 'Mileage last updated ' + (v.mileageUpdated ? fmtDate(v.mileageUpdated) : '(no date)'));
+    }
+  }
+  return out;
+}
+
+// --------------------------------------------------------- documents
+
+export const DOC_TYPES = ['Recall', 'Registration', 'Title', 'Insurance', 'Warranty', 'Inspection', 'Other'];
+export const isDocFileName = (name) => /\.(pdf|jpe?g|png|webp|heic|heif|gif)$/i.test(String(name || ''));
+
+// ------------------------------------------------------ recently deleted
+
+export const RESTORE_DAYS = 30;
+export const deletedAtOf = (r) => (r && (r.deletedAt || r.updatedAt)) || '';
+
+// Records deleted within the last 30 days that can be restored on their own:
+// a picture deleted with its vehicle comes back with the vehicle.
+export function recentlyDeleted(data, now = new Date()) {
+  const since = new Date(now.getTime() - RESTORE_DAYS * 86400000).toISOString();
+  const out = [];
+  for (const c of ['vehicles', 'services', 'photos', 'documents']) {
+    for (const r of (data && data[c]) || []) {
+      if (!r.deleted || r.deletedWith || r.movedTo || deletedAtOf(r) < since) continue;
+      out.push({ collection: c, record: r, at: deletedAtOf(r) });
+    }
+  }
+  return out.sort((a, b) => b.at.localeCompare(a.at));
+}
+
+// --------------------------------------------------------- CSV + Samsara
+
+// RFC 4180 CSV (quoted fields, "" for a quote, CRLF or LF) to rows of text.
+export function parseCsv(text) {
+  const rows = [];
+  let row = [], cell = '', q = false;
+  const s = String(text || '').replace(/^﻿/, '');
+  for (let i = 0; i < s.length; i++) {
+    const c = s[i];
+    if (q) {
+      if (c === '"') { if (s[i + 1] === '"') { cell += '"'; i++; } else q = false; }
+      else cell += c;
+    } else if (c === '"') q = true;
+    else if (c === ',') { row.push(cell); cell = ''; }
+    else if (c === '\n' || c === '\r') {
+      if (c === '\r' && s[i + 1] === '\n') i++;
+      row.push(cell); rows.push(row); row = []; cell = '';
+    } else cell += c;
+  }
+  if (cell !== '' || row.length) { row.push(cell); rows.push(row); }
+  return rows.filter((r) => r.some((x) => String(x).trim() !== ''));
+}
+
+// A Samsara odometer / vehicle export (CSV or Excel): find the vehicle
+// (VIN first, then the New ID or ID # in its name, then the tag) and its
+// latest odometer reading. A reading lower than the app's is not applied
+// unless asked (it is usually a typo or a replaced gauge).
+export function planMileageImport(vehicles, rows, today = new Date()) {
+  const H = (x) => String(x === null || x === undefined ? '' : x).toLowerCase().trim();
+  let hi = -1, cols = null;
+  for (let i = 0; i < Math.min(rows.length, 15) && hi < 0; i++) {
+    const h = (rows[i] || []).map(H);
+    const odo = h.findIndex((x) => /odometer/.test(x)) >= 0 ? h.findIndex((x) => /odometer/.test(x))
+      : h.findIndex((x) => /^(current )?(mileage|miles)\b/.test(x) && !/driven|trip|since/.test(x));
+    if (odo < 0) continue;
+    hi = i;
+    cols = {
+      odo, km: /\bkm\b|kilomet/.test(h[odo]),
+      vin: h.findIndex((x) => /\bvin\b|serial/.test(x)),
+      name: h.findIndex((x) => /^(vehicle|vehicle name|name|asset|asset name|unit|unit id|vehicle id)$/.test(x)),
+      plate: h.findIndex((x) => /plate|tag/.test(x)),
+      date: h.findIndex((x) => /time|date|as of|updated/.test(x) && !/engine/.test(x))
+    };
+  }
+  if (hi < 0) return { error: 'No odometer or mileage column found. Export the vehicle odometer report from Samsara as CSV or Excel.' };
+  const live = (vehicles || []).filter((v) => v && !v.deleted && !isArchived(v));
+  const byVin = new Map(live.filter((v) => normVin(v.vin)).map((v) => [normVin(v.vin), v]));
+  const byTag = new Map(live.filter((v) => normTag(v.tag)).map((v) => [normTag(v.tag), v]));
+  const byOld = new Map(live.filter((v) => v.oldId).map((v) => [String(v.oldId).trim().toUpperCase(), v]));
+  const best = new Map(), unmatched = [];
+  const get = (r, i) => (i >= 0 ? r[i] : '');
+  for (const r of rows.slice(hi + 1)) {
+    let miles = parseNumberLoose(String(get(r, cols.odo) ?? '').replace(/[^\d.,-]/g, ''));
+    if (miles === null || miles <= 0) continue;
+    if (cols.km) miles = miles * 0.621371;
+    miles = Math.round(miles);
+    const name = String(get(r, cols.name) ?? '').trim();
+    const vin = normVin(get(r, cols.vin));
+    const v = (vin && byVin.get(vin)) || (name && (matchPhotoToVehicle(name, live) || byOld.get(name.toUpperCase()) || byTag.get(normTag(name)))) ||
+      byTag.get(normTag(get(r, cols.plate))) || null;
+    if (!v) { unmatched.push(name || vin || '(no name)'); continue; }
+    const date = parseDateLoose(get(r, cols.date)) || isoDate(today);
+    const cur = best.get(v.id);
+    if (!cur || date > cur.date || (date === cur.date && miles > cur.miles)) best.set(v.id, { v, miles, date });
+  }
+  const items = [...best.values()].sort((a, b) => compareUnit(a.v, b.v)).map(({ v, miles, date }) => {
+    const from = Number(v.mileage) || 0;
+    return { vehicleId: v.id, name: displayName(v), from, to: miles, date, change: miles > from ? 'up' : miles === from ? 'same' : 'lower' };
+  });
+  return { items, unmatched, km: cols.km };
+}
