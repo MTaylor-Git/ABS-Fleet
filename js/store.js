@@ -5,7 +5,11 @@
 import * as db from './db.js';
 import { COLLECTIONS, DEFAULT_LOCATIONS, nowIso, compareUnit } from './model.js';
 
-export const data = { vehicles: [], services: [], moves: [], photos: [], meta: null };
+export const data = { vehicles: [], services: [], moves: [], photos: [], documents: [], meta: null };
+
+// Who is signed in (Google account), recorded on deletes.
+let actor = () => '';
+export const setActor = (fn) => { actor = fn; };
 
 const listeners = new Set();
 export const onChange = (fn) => listeners.add(fn);
@@ -27,6 +31,7 @@ export const locationName = (id) => (data.meta.locations.find((l) => l.id === id
 export const vehiclesAt = (locId) => live('vehicles').filter((v) => v.location === locId).sort(compareUnit);
 export const servicesFor = (vehicleId) => live('services').filter((s) => s.vehicleId === vehicleId).sort((a, b) => String(b.date).localeCompare(String(a.date)));
 export const photosFor = (vehicleId) => live('photos').filter((p) => p.vehicleId === vehicleId).sort((a, b) => String(b.takenAt).localeCompare(String(a.takenAt)));
+export const docsFor = (vehicleId) => live('documents').filter((d) => d.vehicleId === vehicleId).sort((a, b) => String(b.issued || b.createdAt || '').localeCompare(String(a.issued || a.createdAt || '')));
 export const movesFor = (vehicleId) => live('moves').filter((m) => m.vehicleId === vehicleId).sort((a, b) => String(b.at).localeCompare(String(a.at)));
 
 function upsertMemory(c, rec) {
@@ -55,9 +60,39 @@ export async function saveMany(c, recs, opts = {}) {
   return out;
 }
 
-export async function remove(c, id) {
+// A delete keeps the record (deleted: true) so it syncs and can be restored
+// for 30 days. extra.deletedWith ties a picture or record to the vehicle or
+// service record it was deleted with.
+export async function remove(c, id, extra = {}) {
   const r = byId(c, id);
-  if (r) await save(c, { ...r, deleted: true });
+  if (r && !r.deleted) await save(c, { ...r, deleted: true, deletedAt: nowIso(), deletedBy: actor() || '', ...extra });
+}
+
+// Bring a deleted record back, with everything deleted together with it.
+// A picture or document whose Drive copy went to Drive's trash is taken out
+// of the trash on the next sync (driveRestore).
+export async function restore(c, id) {
+  const r = byId(c, id);
+  if (!r || !r.deleted) return 0;
+  const back = (x) => {
+    const out = { ...x, deleted: false };
+    delete out.deletedAt; delete out.deletedBy; delete out.deletedWith;
+    if (out.driveTrashed) { out.driveTrashed = false; out.driveRestore = true; }
+    return out;
+  };
+  let n = 1;
+  await save(c, back(r));
+  for (const cc of ['services', 'photos', 'documents']) {
+    const kids = data[cc].filter((x) => x.deleted && x.deletedWith === id);
+    if (kids.length) { n += kids.length; await saveMany(cc, kids.map(back)); }
+  }
+  // Receipts go back on their service record.
+  const ids = new Set([id].concat(data.photos.filter((p) => !p.deleted && p.serviceId).map((p) => p.id)));
+  for (const s of live('services')) {
+    const missing = live('photos').filter((p) => p.serviceId === s.id && ids.has(p.id) && !(s.photoIds || []).includes(p.id));
+    if (missing.length) await save('services', { ...s, photoIds: (s.photoIds || []).concat(missing.map((p) => p.id)) });
+  }
+  return n;
 }
 
 export async function saveMeta(meta, opts = {}) {

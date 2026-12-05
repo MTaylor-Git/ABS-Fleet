@@ -140,7 +140,7 @@ export async function buildWorkbook() {
     const r = { name, byType: {}, byStatus: {}, total: list.length, alerts: 0 };
     TYPES.forEach((t) => { r.byType[t.id] = list.filter((v) => v.type === t.id).length; });
     STATUSES.forEach((s) => { r.byStatus[s] = list.filter((v) => (v.status || 'Active') === s).length; });
-    r.alerts = list.filter((v) => vehicleAlerts(v).length).length;
+    r.alerts = list.filter((v) => vehicleAlerts(v, new Date(), store.docsFor(v.id)).length).length;
     return r;
   };
   const summaryRows = locs.map((l) => summarize(l.name, vehicles.filter((v) => v.location === l.id)));
@@ -173,12 +173,12 @@ export async function buildWorkbook() {
     { label: 'Next Service Mileage', kind: 'miles', value: (v) => v.nextServiceMiles },
     { label: 'Last Service Date', kind: 'date', value: (v) => (lastSvc(v) || {}).date },
     { label: 'Service Cost', kind: 'money', value: (v) => svcCost(v) || null },
-    { label: 'Reminders', kind: 'text', value: (v) => vehicleAlerts(v).map((a) => a.text).join('; ') },
+    { label: 'Reminders', kind: 'text', value: (v) => vehicleAlerts(v, new Date(), store.docsFor(v.id)).map((a) => a.text).join('; ') },
     { label: 'Notes', kind: 'text', value: (v) => v.notes }
   ];
   addSheet(wb, 'All Vehicles', vehicleCols, sorted, { table: 'AllVehicles' });
   const perLocCols = vehicleCols.slice(1);
-  const used = new Set(['summary', 'all vehicles', 'archive', 'service records', 'moves', 'photos']);
+  const used = new Set(['summary', 'all vehicles', 'archive', 'service records', 'documents', 'moves', 'photos']);
   for (const l of locs) {
     let nm = l.name.replace(/[\[\]:*?\/\\]/g, ' ').trim().slice(0, 31) || 'Location';
     while (used.has(nm.toLowerCase())) nm = nm.slice(0, 28) + ' 2';
@@ -209,6 +209,22 @@ export async function buildWorkbook() {
   ];
   const svcRows = services.filter((s) => vById.has(s.vehicleId)).sort((a, b) => String(b.date).localeCompare(String(a.date)) || unit(a.vehicleId).localeCompare(unit(b.vehicleId)));
   addSheet(wb, 'Service Records', serviceCols, svcRows, { table: 'ServiceRecords' });
+
+  // Recall letters, registrations, titles and other paperwork.
+  const docCols = [
+    { label: 'New ID', kind: 'text', value: (d) => unit(d.vehicleId) },
+    { label: 'Make & Model', kind: 'text', value: (d) => (vById.get(d.vehicleId) || {}).makeModel },
+    { label: 'Location', kind: 'text', value: (d) => store.locationName((vById.get(d.vehicleId) || {}).location) },
+    { label: 'Type', kind: 'text', value: (d) => d.docType },
+    { label: 'Title', kind: 'text', value: (d) => d.title },
+    { label: 'Status', kind: 'text', value: (d) => (d.docType === 'Recall' ? d.status || 'Open' : '') },
+    { label: 'Issued', kind: 'date', value: (d) => d.issued },
+    { label: 'Expires', kind: 'date', value: (d) => d.expires },
+    { label: 'Notes', kind: 'text', value: (d) => d.notes },
+    { label: 'Google Drive', kind: 'link', value: (d) => (d.driveId ? { text: 'Open document', url: fileLink(d.driveId) } : { text: 'Not synced yet', url: '' }) }
+  ];
+  const docRows = store.live('documents').filter((d) => vById.has(d.vehicleId)).sort((a, b) => unit(a.vehicleId).localeCompare(unit(b.vehicleId)) || String(b.issued || '').localeCompare(String(a.issued || '')));
+  addSheet(wb, 'Documents', docCols, docRows, { table: 'Documents' });
 
   const moveCols = [
     { label: 'Date / Time', kind: 'datetime', value: (m) => m.at },
@@ -249,6 +265,24 @@ function cellValue(v) {
     return null;
   }
   return v;
+}
+
+// The first visible sheet as rows of cell values (for the Samsara import).
+export async function readTable(file) {
+  const ExcelJS = await loadExcelJS();
+  const wb = new ExcelJS.Workbook();
+  await wb.xlsx.load(await file.arrayBuffer());
+  let rows = null;
+  wb.eachSheet((ws) => {
+    if (rows || (ws.state && ws.state !== 'visible')) return;
+    rows = [];
+    ws.eachRow({ includeEmpty: false }, (row) => {
+      const vals = [];
+      row.eachCell({ includeEmpty: true }, (cell, col) => { vals[col - 1] = cellValue(cell.value); });
+      rows.push(Array.from(vals, (x) => (x === undefined ? null : x)));
+    });
+  });
+  return rows || [];
 }
 
 export async function readWorkbook(file) {

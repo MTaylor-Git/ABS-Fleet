@@ -1,9 +1,9 @@
 // IndexedDB: the copy of the fleet data kept on this device (works offline).
-// Stores: vehicles, services, moves, photos (records, keyed by id),
-// blobs (photo images: { full, thumb } keyed by photo id) and kv (settings).
+// Stores: vehicles, services, moves, photos, documents (records, keyed by id),
+// blobs (files: { full, thumb? } keyed by photo or document id) and kv (settings).
 const DB_NAME = 'abs-fleet';
-const DB_VERSION = 1;
-const RECORD_STORES = ['vehicles', 'services', 'moves', 'photos'];
+const DB_VERSION = 2;   // 2: documents
+const RECORD_STORES = ['vehicles', 'services', 'moves', 'photos', 'documents'];
 
 let opening = null;
 function open() {

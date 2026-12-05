@@ -145,6 +145,10 @@ export async function updateFileContent(id, blob, mimeType) {
 export const downloadBlob = (id) => api(API + '/files/' + encodeURIComponent(id) + '?alt=media', { as: 'blob' });
 export const downloadText = (id) => api(API + '/files/' + encodeURIComponent(id) + '?alt=media', { as: 'text' });
 
+export async function untrashFile(id) {
+  return api(API + '/files/' + encodeURIComponent(id) + '?fields=id', { method: 'PATCH', body: JSON.stringify({ trashed: false }), headers: { 'Content-Type': 'application/json; charset=UTF-8' } });
+}
+
 export async function trashFile(id) {
   return api(API + '/files/' + encodeURIComponent(id) + '?fields=id', { method: 'PATCH', body: JSON.stringify({ trashed: true }), headers: { 'Content-Type': 'application/json; charset=UTF-8' } });
 }
@@ -152,11 +156,11 @@ export async function trashFile(id) {
 export const fileLink = (id) => 'https://drive.google.com/file/d/' + id + '/view';
 export const folderLink = (id) => 'https://drive.google.com/drive/folders/' + id;
 
-// The ABS Fleet folder and its Photos / Exports subfolders, created on first
+// The ABS Fleet folder and its Photos / Documents / Exports subfolders, created on first
 // sync. Ids are remembered on this device and checked again if Drive says no.
 export async function ensureFolders() {
   const cached = readJson(FOLDERS_KEY);
-  if (cached.root && cached.photos && cached.exports) {
+  if (cached.root && cached.photos && cached.exports && cached.documents) {
     try {
       const f = await getFile(cached.root);
       if (f && !f.trashed) return cached;
@@ -167,7 +171,8 @@ export async function ensureFolders() {
   const root = (await findByRole('root')) || (await createFolder('ABS Fleet', 'root'));
   const photos = (await findByRole('photos')) || (await createFolder('Photos', 'photos', root.id));
   const exports = (await findByRole('exports')) || (await createFolder('Exports', 'exports', root.id));
-  const out = { root: root.id, photos: photos.id, exports: exports.id };
+  const documents = (await findByRole('documents')) || (await createFolder('Documents', 'documents', root.id));
+  const out = { root: root.id, photos: photos.id, exports: exports.id, documents: documents.id };
   writeJson(FOLDERS_KEY, out);
   return out;
 }

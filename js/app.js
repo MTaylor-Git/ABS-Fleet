@@ -8,23 +8,28 @@ import * as excel from './excel.js';
 import {
   TYPES, typeById, STATUSES, SERVICE_CATEGORIES, FIELDS, uid, nowIso, isoDate,
   fmtDate, fmtMonth, fmtMiles, fmtMoney, suggestUnitId, displayName, vehicleAlerts,
-  parseNumberLoose, planImport, normVin, slug, ARCHIVED, isArchived, matchPhotoToVehicle, isImageName
+  parseNumberLoose, planImport, normVin, slug, ARCHIVED, isArchived, matchPhotoToVehicle, isImageName,
+  vinCheck, dataIssues, DQ_CHECKS, DOC_TYPES, recentlyDeleted, parseCsv, planMileageImport
 } from './model.js';
 import { readZip } from './zip.js';
-import { vehicleSvg, icon } from './icons.js';
+import { vehicleSvg, icon, VEHICLE_PICTURES } from './icons.js';
+import { startScanner } from './qr.js';
+import { printLabels, printVehicle } from './print.js';
 
-const APP_VERSION = '1.5.1';
+const APP_VERSION = '1.6.0';
 const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const FIELD = Object.fromEntries(FIELDS.map((f) => [f.key, f]));
+// Reminders including the vehicle's documents (open recalls, expiring papers).
+const alertsFor = (v) => vehicleAlerts(v, new Date(), store.docsFor(v.id));
 const GROUPS = [
   { title: 'Vehicle', keys: ['type', 'unitId', 'oldId', 'year', 'makeModel', 'vin', 'tag', 'regExp'] },
   { title: 'Assignment', keys: ['location', 'status', 'soldDate', 'driver', 'decal', 'decalCompleted', 'samsara'] },
   { title: 'Mileage & Service', keys: ['mileage', 'mileageUpdated', 'inspectionDue', 'nextServiceDate', 'nextServiceMiles'] }
 ];
 
-const filter = { q: '', type: 'all', shop: false, attention: false };
+const filter = { q: '', type: 'all', shop: false, attention: false, overdue: false, reg: false, spend: false };
 let sheet = null;          // what the big dialog shows: { kind, ... }
 let deferredInstall = null;
 
@@ -167,12 +172,101 @@ function thumbHtml(p, { removable = false } = {}) {
     '</button>';
 }
 
+// Left-edge colour on a tile / table row: red overdue, blue in the shop,
+// amber due soon.
+function bandOf(v, worst) {
+  if (worst === undefined) { const a = alertsFor(v); worst = a.some((x) => x.level === 'bad') ? 'bad' : a.length ? 'warn' : ''; }
+  if (worst === 'bad') return 'bad';
+  if (v.status === 'In Shop' || v.status === 'Out of Service') return 'shop';
+  return worst === 'warn' ? 'warn' : '';
+}
+
+// ------------------------------------------------------------ dashboard strip
+
+function spentThisMonth() {
+  const m = isoDate().slice(0, 7);
+  const byVehicle = new Map();
+  let total = 0, n = 0;
+  for (const x of store.live('services')) {
+    if (!String(x.date || '').startsWith(m)) continue;
+    const v = store.byId('vehicles', x.vehicleId);
+    if (!v || v.deleted) continue;
+    n++; total += Number(x.cost) || 0;
+    byVehicle.set(v.id, (byVehicle.get(v.id) || 0) + (Number(x.cost) || 0));
+  }
+  return { total, n, byVehicle };
+}
+
+function renderDash(vehicles, shopN) {
+  const month = new Date().toLocaleString('en-US', { month: 'long' });
+  const ym = isoDate().slice(0, 7);
+  const overdueN = vehicles.filter((v) => alertsFor(v).some((a) => a.level === 'bad')).length;
+  const regN = vehicles.filter((v) => v.regExp === ym).length;
+  const sp = spentThisMonth();
+  const money = '$' + Math.round(sp.total).toLocaleString('en-US');
+  const tile = (key, cls, ic, num, label, sub) => '<button type="button" class="dash-tile ' + cls + (filter[key] ? ' on' : '') + '" data-dash="' + key + '" aria-pressed="' + !!filter[key] + '">' +
+    '<span class="dash-ico">' + icon(ic) + '</span><span class="dash-num">' + esc(num) + '</span><span class="dash-label">' + esc(label) + (sub ? '<small>' + esc(sub) + '</small>' : '') + '</span></button>';
+  $('#dash').innerHTML =
+    tile('shop', 'shop', 'wrench', shopN, 'In shop', 'or out of service') +
+    tile('overdue', 'bad', 'alert', overdueN, 'Overdue', 'registration, DOT, service') +
+    tile('reg', 'blue', 'calendar', regN, 'Registrations', 'due in ' + month) +
+    tile('spend', 'ok', 'dollar', money, 'Spent in ' + month, sp.n + ' service record' + (sp.n === 1 ? '' : 's'));
+}
+
+// ------------------------------------------------------------ table view
+
+const view = () => LS.get('view', 'board');
+const TABLE_COLS = [
+  { key: 'unitId', label: 'New ID', val: (v) => displayName(v) },
+  { key: 'type', label: 'Type', val: (v) => typeById(v.type).label.replace(/ \(.*\)/, '') },
+  { key: 'year', label: 'Year', num: true, val: (v) => v.year || '' },
+  { key: 'makeModel', label: 'Make & Model', val: (v) => v.makeModel || '' },
+  { key: 'location', label: 'Location', val: (v) => store.locationName(v.location) },
+  { key: 'status', label: 'Status', val: (v) => v.status || 'Active' },
+  { key: 'driver', label: 'Driver / Route', val: (v) => v.driver || '' },
+  { key: 'tag', label: 'Tag', val: (v) => v.tag || '' },
+  { key: 'vin', label: 'VIN', mono: true, val: (v) => v.vin || '' },
+  { key: 'mileage', label: 'Mileage', num: true, val: (v) => (v.mileage === '' || v.mileage === null || v.mileage === undefined ? '' : Number(v.mileage)), show: (x) => fmtMiles(x) },
+  { key: 'mileageUpdated', label: 'Updated', val: (v) => v.mileageUpdated || '', show: (x) => fmtDate(x) },
+  { key: 'regExp', label: 'Reg. Exp.', val: (v) => v.regExp || '', show: (x) => fmtMonth(x) },
+  { key: 'alerts', label: 'Reminders', val: (v) => alertsFor(v).map((a) => a.text).join('; ') }
+];
+
+function tableHtml(list) {
+  const sort = LS.get('tableSort', { key: 'unitId', dir: 1 });
+  const col = TABLE_COLS.find((c) => c.key === sort.key) || TABLE_COLS[0];
+  const rows = list.map((v) => ({ v, vals: TABLE_COLS.map((c) => c.val(v)) }));
+  const i = TABLE_COLS.indexOf(col);
+  rows.sort((a, b) => {
+    const x = a.vals[i], y = b.vals[i];
+    if (x === '' && y !== '') return 1;
+    if (y === '' && x !== '') return -1;
+    const r = col.num ? Number(x) - Number(y) : String(x).localeCompare(String(y), 'en', { numeric: true });
+    return (r || cmp(a.v, b.v)) * sort.dir;
+  });
+  if (!list.length) return '<div class="lot-empty">No vehicles match the filter.</div>';
+  return '<div class="table-wrap"><table class="fleet-table"><caption>' + list.length + ' vehicle' + (list.length === 1 ? '' : 's') + ' · tap a heading to sort</caption><thead><tr>' +
+    TABLE_COLS.map((c) => '<th data-sort="' + c.key + '"' + (c.num ? ' class="num"' : '') + ' aria-sort="' + (c === col ? (sort.dir > 0 ? 'ascending' : 'descending') : 'none') + '">' + esc(c.label) + (c === col ? (sort.dir > 0 ? ' ▲' : ' ▼') : '') + '</th>').join('') +
+    '</tr></thead><tbody>' +
+    rows.map(({ v, vals }) => {
+      const band = bandOf(v);
+      return '<tr data-id="' + v.id + '"' + (band ? ' class="band-' + band + '"' : '') + ' tabindex="0">' + TABLE_COLS.map((c, k) => {
+        const x = vals[k];
+        const shown = c.show ? c.show(x) : x;
+        return '<td' + (c.num ? ' class="num"' : c.mono ? ' class="mono"' : c.key === 'alerts' && x ? ' class="alerts"' : '') + '>' + (k === 0 ? '<b>' + esc(shown) + '</b>' : esc(shown)) + '</td>';
+      }).join('') + '</tr>';
+    }).join('') + '</tbody></table></div>';
+}
+
 // ------------------------------------------------------------ board
 
 function matches(v) {
   if (filter.type !== 'all' && v.type !== filter.type) return false;
   if (filter.shop && v.status !== 'In Shop' && v.status !== 'Out of Service') return false;
-  if (filter.attention && !vehicleAlerts(v).length) return false;
+  if (filter.attention && !alertsFor(v).length) return false;
+  if (filter.overdue && !alertsFor(v).some((a) => a.level === 'bad')) return false;
+  if (filter.reg && v.regExp !== isoDate().slice(0, 7)) return false;
+  if (filter.spend && !spentThisMonth().byVehicle.has(v.id)) return false;
   const q = filter.q.trim().toLowerCase();
   if (!q) return true;
   return [v.unitId, v.oldId, v.vin, v.tag, v.driver, v.makeModel, v.year, v.decal, v.notes].some((x) => String(x ?? '').toLowerCase().includes(q));
@@ -199,11 +293,12 @@ function hydrateCovers(root) {
 
 function tileHtml(v) {
   const t = typeById(v.type);
-  const alerts = vehicleAlerts(v);
+  const alerts = alertsFor(v);
   const worst = alerts.some((a) => a.level === 'bad') ? 'bad' : alerts.length ? 'warn' : '';
   const status = v.status && v.status !== 'Active' ? '<span class="badge ' + (v.status === 'In Shop' ? 'shop' : 'oos') + '">' + esc(v.status) + '</span>' : '';
+  const band = bandOf(v, worst);
   const meta = [v.driver, v.tag].filter(Boolean).map(esc).join(' · ');
-  return '<button type="button" class="tile" data-id="' + v.id + '" style="--tc:' + t.color + '" aria-label="' + esc(displayName(v)) + ', ' + esc(t.label) + '">' +
+  return '<button type="button" class="tile' + (band ? ' band-' + band : '') + '" data-id="' + v.id + '" style="--tc:' + t.color + '" aria-label="' + esc(displayName(v)) + ', ' + esc(t.label) + '">' +
     '<span class="tile-art">' + artHtml(v) + '</span>' +
     '<span class="tile-id">' + esc(displayName(v)) + '</span>' +
     '<span class="tile-sub">' + esc([v.year, v.makeModel].filter(Boolean).join(' ') || t.label) + '</span>' +
@@ -238,14 +333,27 @@ function renderBoard() {
       (t.id === 'all' ? '' : '<span class="chip-dot" style="background:' + t.color + '"></span>') + esc(t.plural) + ' <b>' + n + '</b></button>';
   }).join('');
   const shopN = vehicles.filter((v) => v.status === 'In Shop' || v.status === 'Out of Service').length;
-  const attnN = vehicles.filter((v) => vehicleAlerts(v).length).length;
+  const attnN = vehicles.filter((v) => alertsFor(v).length).length;
   $('#toggleChips').innerHTML =
-    '<button type="button" class="chip warn' + (filter.shop ? ' on' : '') + '" data-toggle="shop">' + icon('wrench') + 'In Shop <b>' + shopN + '</b></button>' +
     '<button type="button" class="chip bad' + (filter.attention ? ' on' : '') + '" data-toggle="attention">' + icon('alert') + 'Reminders <b>' + attnN + '</b></button>' +
+    '<button type="button" class="chip dq" data-open="dq">' + icon('check') + 'Data check <b>' + dataIssues(everything).length + '</b></button>' +
     '<button type="button" class="chip" data-open="archive">' + icon('history') + 'Archive <b>' + archivedN + '</b></button>';
 
   const locs = store.locations();
   const known = new Set(locs.map((l) => l.id));
+  renderDash(vehicles, shopN);
+  if (view() === 'table') {
+    $('#board').innerHTML = tableHtml(vehicles.filter(matches));
+    $('#board').classList.add('as-table');
+    $('#board').classList.toggle('empty-fleet', !everything.length);
+    $('#emptyFleet').hidden = !!everything.length;
+    $('.board-hint').hidden = true;
+    for (const b of $$('#viewToggle [data-view]')) b.classList.toggle('on', b.dataset.view === 'table');
+    return;
+  }
+  $('#board').classList.remove('as-table');
+  $('.board-hint').hidden = false;
+  for (const b of $$('#viewToggle [data-view]')) b.classList.toggle('on', b.dataset.view === 'board');
   const lots = locs.map((l) => {
     const all = vehicles.filter((v) => v.location === l.id);
     return lotHtml(l, all.filter(matches).sort(cmp), all);
@@ -368,11 +476,19 @@ function setupDrag() {
   window.addEventListener('pointercancel', (e) => { if (d && e.pointerId === d.pid) finish(false); });
   window.addEventListener('touchmove', (e) => { if (d && d.active) e.preventDefault(); }, { passive: false });
   window.addEventListener('keydown', (e) => { if (e.key === 'Escape' && d && d.active) finish(false); });
+  board.addEventListener('keydown', (e) => { const r = e.target.closest('tr[data-id]'); if (r && e.key === 'Enter') openVehicle(r.dataset.id); });
   board.addEventListener('contextmenu', (e) => { if (e.target.closest('.tile')) e.preventDefault(); });
   board.addEventListener('click', (e) => {
     if (suppressClick) { e.preventDefault(); return; }
-    const tile = e.target.closest('.tile');
+    const tile = e.target.closest('.tile, tr[data-id]');
     if (tile) return openVehicle(tile.dataset.id);
+    const th = e.target.closest('th[data-sort]');
+    if (th) {
+      const cur = LS.get('tableSort', { key: 'unitId', dir: 1 });
+      LS.set('tableSort', { key: th.dataset.sort, dir: cur.key === th.dataset.sort ? -cur.dir : 1 });
+      renderBoard();
+      return;
+    }
     const add = e.target.closest('[data-act="add-here"]');
     if (add) newVehicle(add.dataset.loc);
     const mil = e.target.closest('[data-act="mileage"]');
@@ -402,7 +518,12 @@ function renderSheet() {
   else if (sheet.kind === 'archive') d.innerHTML = archiveHtml();
   else if (sheet.kind === 'mileage') d.innerHTML = mileageHtml();
   else if (sheet.kind === 'photos') d.innerHTML = photoImportHtml();
+  else if (sheet.kind === 'dq') d.innerHTML = dqHtml();
+  else if (sheet.kind === 'trash') d.innerHTML = trashHtml();
+  else if (sheet.kind === 'samsara') d.innerHTML = samsaraHtml();
+  else if (sheet.kind === 'labels') d.innerHTML = labelsHtml();
   hydratePhotos(d);
+  hydrateDocs(d);
   hydrateCovers(d);
   if (sheet.keepScroll) { const b = $('.sheet-body', d); if (b) b.scrollTop = scroll; sheet.keepScroll = false; }
   if (sheet.kind === 'vehicle' && (sheet.mode === 'edit' || sheet.mode === 'new')) wireVehicleForm();
@@ -417,7 +538,8 @@ function head({ art = '', title, sub = '', tags = '', color = '#0070C0' }) {
 
 // ---------------------------------------------------------- vehicle page
 
-function openVehicle(id, tab = 'details') { openSheet({ kind: 'vehicle', id, tab, mode: 'view' }); }
+function openVehicle(id, tab = 'details', back = '') { openSheet({ kind: 'vehicle', id, tab, mode: 'view', back }); }
+const BACK_LABEL = { dq: 'Data check', archive: 'Archive' };
 function newVehicle(location) {
   openSheet({ kind: 'vehicle', id: null, tab: 'details', mode: 'new', draft: { type: 'truck', status: 'Active', location: location || (store.locations()[0] || {}).id } });
 }
@@ -431,16 +553,18 @@ function vehicleSheetHtml() {
   const v = store.byId('vehicles', sheet.id);
   if (!v || v.deleted) return '<div class="sheet-inner">' + head({ title: 'Vehicle not found' }) + '<div class="sheet-body"><p>This vehicle was deleted.</p></div></div>';
   const t = typeById(v.type);
-  const nSvc = store.servicesFor(v.id).length, nPh = store.photosFor(v.id).length;
+  const nSvc = store.servicesFor(v.id).length, nPh = store.photosFor(v.id).length, nDoc = store.docsFor(v.id).length;
   const tags = '<span class="loc-tag">' + esc(store.locationName(v.location) || 'Unassigned') + '</span>' +
     (v.status && v.status !== 'Active' ? '<span class="badge ' + (v.status === 'In Shop' ? 'shop' : 'oos') + '">' + esc(v.status) + '</span>' : '<span class="badge ok">Active</span>');
-  const tabs = [['details', 'Details', 'info'], ['service', 'Service' + (nSvc ? ' (' + nSvc + ')' : ''), 'wrench'], ['photos', 'Photos' + (nPh ? ' (' + nPh + ')' : ''), 'camera'], ['history', 'History', 'history']];
+  const tabs = [['details', 'Details', 'info'], ['service', 'Service' + (nSvc ? ' (' + nSvc + ')' : ''), 'wrench'], ['photos', 'Photos' + (nPh ? ' (' + nPh + ')' : ''), 'camera'], ['docs', 'Documents' + (nDoc ? ' (' + nDoc + ')' : ''), 'file'], ['history', 'History', 'history']];
   let body;
   if (sheet.mode === 'edit') body = vehicleFormHtml(sheet.draft || v);
   else if (sheet.tab === 'service') body = serviceTabHtml(v);
   else if (sheet.tab === 'photos') body = photosTabHtml(v);
+  else if (sheet.tab === 'docs') body = docsTabHtml(v);
   else if (sheet.tab === 'history') body = historyTabHtml(v);
   else body = detailsHtml(v);
+  if (sheet.back && BACK_LABEL[sheet.back] && sheet.mode === 'view') body = '<button type="button" class="btn small ghost back-btn" data-act="back">‹ ' + esc(BACK_LABEL[sheet.back]) + '</button>' + body;
   return '<div class="sheet-inner">' +
     head({ art: artHtml(v), title: displayName(v), sub: [v.year, v.makeModel].filter(Boolean).join(' ') || t.label, tags, color: t.color }) +
     (sheet.mode === 'edit' ? '' : '<nav class="tabs" role="tablist">' + tabs.map(([k, l, i]) => '<button type="button" role="tab" class="tab' + (sheet.tab === k ? ' on' : '') + '" data-tab="' + k + '" aria-selected="' + (sheet.tab === k) + '">' + icon(i) + '<span>' + esc(l) + '</span></button>').join('') + '</nav>') +
@@ -462,11 +586,12 @@ function valueHtml(f, v) {
 }
 
 function detailsHtml(v) {
-  const alerts = isArchived(v) ? [] : vehicleAlerts(v);
+  const alerts = isArchived(v) ? [] : alertsFor(v);
   const locs = store.locations();
   return (isArchived(v) ? '<div class="archived-note">' + icon('history') + '<div><b>In the Archive</b><small>' + esc(ARCHIVED + (v.soldDate ? ' on ' + fmtDate(v.soldDate) : '')) + '. It is not on the board.</small></div>' +
       '<button type="button" class="btn small" data-act="unarchive">Return to fleet</button></div>' : '') +
     (alerts.length ? '<ul class="alert-list">' + alerts.map((a) => '<li class="' + a.level + '">' + icon('alert') + esc(a.text) + '</li>').join('') + '</ul>' : '') +
+    dqInlineHtml(v) +
     '<div class="move-row"><span class="label">Location</span><div class="seg">' +
     locs.map((l) => '<button type="button" class="seg-btn' + (l.id === v.location ? ' on' : '') + '" data-act="move-to" data-loc="' + esc(l.id) + '">' + esc(l.name) + '</button>').join('') +
     '</div></div>' +
@@ -474,8 +599,10 @@ function detailsHtml(v) {
       g.keys.filter((k) => k !== 'location').map((k) => '<div' + (k === 'vin' ? ' class="wide-sm"' : '') + '><dt>' + esc(FIELD[k].label) + '</dt><dd>' + valueHtml(FIELD[k], v) + '</dd></div>').join('') +
       '</dl></section>').join('') +
     '<section class="dl-group"><h3>Notes</h3><p class="notes">' + (v.notes ? esc(v.notes) : '<span class="muted">No notes</span>') + '</p></section>' +
-    '<div class="row-between sticky-actions"><button type="button" class="btn ghost danger-text" data-act="delete-vehicle">' + icon('trash') + 'Delete</button>' +
-    '<button type="button" class="btn primary" data-act="edit-vehicle">' + icon('edit') + 'Edit details</button></div>';
+    '<div class="row-between sticky-actions"><button type="button" class="btn ghost danger-text" data-act="delete-vehicle">' + icon('trash') + '<span class="hide-xs">Delete</span></button>' +
+    '<div class="row-end"><button type="button" class="btn ghost" data-act="print-vehicle" title="Print a one-page record">' + icon('print') + '<span class="hide-xs">Print</span></button>' +
+    '<button type="button" class="btn ghost" data-act="label-one" title="Print a QR sticker">' + icon('qr') + '<span class="hide-xs">QR sticker</span></button>' +
+    '<button type="button" class="btn primary" data-act="edit-vehicle">' + icon('edit') + 'Edit</button></div></div>';
 }
 
 function inputHtml(f, v) {
@@ -525,7 +652,11 @@ function wireVehicleForm() {
     lastSuggestion = s;
     const vin = normVin(form.elements.vin.value);
     const hint = $('#vinHint');
-    if (hint) hint.textContent = vin ? vin.length + ' of 17 characters' + (vin.length === 17 ? ' ✓' : '') : 'Tap the VIN sticker or title for the 17 characters';
+    if (hint) {
+      const vc = vin.length === 17 ? vinCheck(vin) : null;
+      hint.textContent = !vin ? 'Type all 17 characters from the VIN plate or title' : vin.length + ' of 17 characters' + (vc ? (vc.ok ? ' ✓ check digit OK' : ' ✗ ' + vc.text) : '');
+      hint.classList.toggle('error-text', !!vc && !vc.ok);
+    }
     if (sheet.mode === 'new' && type) {
       const t = typeById(type);
       const h = $('.sheet-head');
@@ -554,6 +685,11 @@ async function saveVehicleForm(form) {
   }
   if (out.status === ARCHIVED && !out.soldDate) out.soldDate = isoDate();
   if (!out.unitId && !out.vin && !out.makeModel) { toast('Enter at least a New ID, VIN or Make & Model.', { error: true }); return; }
+  const prev = sheet.mode === 'new' ? null : store.byId('vehicles', sheet.id);
+  if (out.vin && (!prev || normVin(prev.vin) !== out.vin)) {
+    const vc = vinCheck(out.vin, out.year);
+    if (!vc.ok && !(await confirmBox({ title: 'Check the VIN', text: vc.text + '. Compare it with the VIN plate or the title. Save anyway?', ok: 'Save anyway' }))) return;
+  }
   const others = store.live('vehicles').filter((v) => v.id !== sheet.id);
   if (out.vin && others.some((v) => normVin(v.vin) === out.vin)) {
     if (!(await confirmBox({ title: 'Same VIN as another vehicle', text: 'Another vehicle already has VIN ' + out.vin + '. Save anyway?', ok: 'Save' }))) return;
@@ -705,6 +841,7 @@ function openLightbox(id) {
     '<div class="lb-bar"><input type="text" id="lbCaption" placeholder="Add a caption" value="' + esc(p.caption || '') + '">' +
     (p.driveId ? '<a class="btn ghost light" target="_blank" rel="noopener" href="' + drive.fileLink(p.driveId) + '">' + icon('drive') + 'Drive</a>' : '<span class="muted small">Not in Drive yet</span>') +
     '<button type="button" class="btn light' + (v.coverPhotoId === p.id ? ' ghost' : ' primary') + '" data-lb="cover">★ ' + (v.coverPhotoId === p.id ? 'Remove as vehicle picture' : 'Use as vehicle picture') + '</button>' +
+    '<button type="button" class="btn ghost light" data-lb="todoc" title="For a letter, registration or other paper">' + icon('file') + 'Move to Documents</button>' +
     '<button type="button" class="btn ghost light" data-lb="save">' + icon('download') + 'Save</button>' +
     '<button type="button" class="btn danger" data-lb="delete">' + icon('trash') + '</button></div></div>';
   hydratePhotos(d);
@@ -722,16 +859,29 @@ function openLightbox(id) {
       toast(on ? 'This picture now shows on ' + displayName(cur) + '\'s tile' : displayName(cur) + ' shows its drawing again');
       return;
     }
+    if (b.dataset.lb === 'todoc') {
+      let full = (await store.getBlob(p.id) || {}).full;
+      if (!full && p.driveId && drive.tokenValid()) full = await drive.downloadBlob(p.driveId).catch(() => null);
+      if (!full) { toast('This picture isn\'t on this device yet. Sign in to sync first.', { error: true }); return; }
+      const thumb = await resize(await loadBitmap(full), 360, 0.72);
+      const cap = (($('#lbCaption', d) || {}).value || p.caption || '').trim();
+      d.onclose = null; d.close();
+      openSheet({ kind: 'vehicle', id: p.vehicleId, tab: 'docs', mode: 'view', doc: {
+        docType: /recall|campaign|\bcil\b/i.test(cap) ? 'Recall' : 'Other', title: cap, issued: isoDate(new Date(p.takenAt)), status: 'Open', fromPhoto: p.id,
+        pending: { full, thumb, fileName: 'picture.jpg', mimeType: 'image/jpeg', url: URL.createObjectURL(thumb) } } });
+      return;
+    }
     if (b.dataset.lb === 'save') {
       const blob = (await store.getBlob(p.id) || {}).full;
       if (blob) downloadFile(blob, sync.photoFileName(p));
     } else if (b.dataset.lb === 'delete') {
-      if (!(await confirmBox({ title: 'Delete this picture?', text: p.driveId ? 'It also goes to the trash in Google Drive.' : '', ok: 'Delete', danger: true }))) return;
+      if (!(await confirmBox({ title: 'Delete this picture?', text: 'You can restore it from Settings → Recently deleted for 30 days.', ok: 'Delete', danger: true }))) return;
       await store.remove('photos', p.id);
       const owner = store.byId('vehicles', p.vehicleId);
       if (owner && owner.coverPhotoId === p.id) await store.save('vehicles', { ...owner, coverPhotoId: '' });
       for (const s of store.live('services').filter((x) => (x.photoIds || []).includes(p.id))) await store.save('services', { ...s, photoIds: s.photoIds.filter((x) => x !== p.id) });
-      d.close(); renderSheet(); toast('Picture deleted');
+      d.close(); renderSheet(); renderBoard();
+      toast('Picture deleted', { action: 'Undo', timeout: 8000, onAction: async () => { await store.restore('photos', p.id); renderSheet(); renderBoard(); } });
     }
   };
   d.onclose = async () => {
@@ -747,7 +897,7 @@ function syncLabel() {
   const st = sync.status;
   if (!drive.isConnected()) return { cls: 'off', text: 'Local only', title: 'Data is saved on this device only. Connect Google Drive in Settings.' };
   if (!navigator.onLine || st.state === 'offline') return { cls: 'off', text: 'Offline', title: 'Changes are saved here and sync when back online.' };
-  if (st.state === 'syncing') return { cls: 'busy', text: st.progress ? st.progress.replace('Uploading photos', 'Photos') : 'Syncing…', title: st.progress || 'Syncing with Google Drive' };
+  if (st.state === 'syncing') return { cls: 'busy', text: st.progress ? st.progress.replace('Uploading files', 'Files') : 'Syncing…', title: st.progress || 'Syncing with Google Drive' };
   if (!drive.tokenValid() || st.state === 'auth') return { cls: 'warn', text: 'Sign in to sync', title: 'Your Google sign-in expired. Tap to sign in again.' };
   if (st.state === 'error') return { cls: 'bad', text: 'Sync error', title: st.error };
   return { cls: 'ok', text: st.lastSync ? 'Synced ' + relTime(st.lastSync) : 'Sync now', title: 'Google Drive: ABS Fleet folder. Tap to sync now.' };
@@ -818,7 +968,10 @@ function settingsHtml() {
     '<button type="button" class="btn" data-act="photos-zip">' + icon('image') + 'Import photos (ZIP)</button>' +
     '<button type="button" class="btn ghost" data-act="photos-folder">' + icon('image') + 'Import photos (folder)</button>' +
     '<button type="button" class="btn" data-act="export">' + icon('download') + 'Export to Excel</button>' +
-    '<button type="button" class="btn ghost" data-act="backup">Download backup (.json)</button></div></section>' +
+    '<button type="button" class="btn ghost" data-act="backup">Download backup (.json)</button></div>' +
+    '<div class="row-wrap"><button type="button" class="btn" data-act="samsara">' + icon('upload') + 'Import Samsara mileage</button>' +
+    '<button type="button" class="btn" data-act="labels">' + icon('qr') + 'Print QR stickers</button>' +
+    '<button type="button" class="btn ghost" data-act="trash">' + icon('restore') + 'Recently deleted (' + recentlyDeleted(store.data).length + ')</button></div></section>' +
 
     '<section class="card"><h3>' + icon('install') + 'Install the app</h3>' +
     (standalone ? '<p>Installed. It opens from your home screen / Start menu like any other app.</p>'
@@ -946,7 +1099,8 @@ function mileageHtml() {
   return '<div class="sheet-inner">' + head({ title: 'Update mileage', sub: store.locationName(loc) + ' · ' + list.length + ' vehicles (trailers left out)' }) +
     '<div class="sheet-body">' +
     '<div class="seg">' + locs.map((l) => '<button type="button" class="seg-btn' + (l.id === loc ? ' on' : '') + '" data-act="mileage-loc" data-loc="' + esc(l.id) + '">' + esc(l.name) + '</button>').join('') + '</div>' +
-    '<p class="muted small">Type the new odometer reading for each vehicle you checked; leave the rest blank. Saving sets “Mileage Updated” to today.</p>' +
+    '<div class="row-between"><p class="muted small">Type the new odometer reading for each vehicle you checked; leave the rest blank. Saving sets “Mileage Updated” to today.</p>' +
+    '<button type="button" class="btn small" data-act="samsara">' + icon('upload') + 'Import from Samsara</button></div>' +
     (list.length ? '<form id="mileageForm" class="mileage-form" autocomplete="off"><table class="mileage-table"><thead><tr><th>Vehicle</th><th>Last reading</th><th>New mileage</th></tr></thead><tbody>' +
       list.map((v) => '<tr><td><b>' + esc(displayName(v)) + '</b><small>' + esc([v.year, v.makeModel].filter(Boolean).join(' ')) + '</small></td>' +
         '<td>' + (v.mileage ? esc(fmtMiles(v.mileage)) + '<small>' + esc(fmtDate(v.mileageUpdated) || 'no date') + '</small>' : '<span class="muted">—</span>') + '</td>' +
@@ -1089,13 +1243,382 @@ async function doPhotoImport(useAsCover = false) {
   renderBoard();
 }
 
+// ------------------------------------------------------------ data check
+// Likely typos and missing basics (model.dataIssues). "OK as is" stores the
+// check in the vehicle's dqIgnore so it stops showing for that vehicle.
+
+function dqInlineHtml(v) {
+  if (isArchived(v)) return '';
+  const issues = dataIssues(store.live('vehicles')).filter((i) => i.vehicleId === v.id);
+  const ign = v.dqIgnore || [];
+  if (!issues.length && !ign.length) return '';
+  return '<section class="dq-inline"><h3>' + icon('check') + 'Data check</h3>' +
+    (issues.length ? '<ul>' + issues.map((i) => '<li class="' + i.level + '"><span>' + esc(i.text) + '</span><button type="button" class="btn small ghost" data-act="dq-ignore" data-id="' + v.id + '" data-code="' + i.code + '">OK as is</button></li>').join('') + '</ul>' : '') +
+    (ign.length ? '<p class="muted small">Marked OK as is: ' + ign.map((c) => esc(DQ_CHECKS[c] || c)).join(', ') + ' · <button type="button" class="link-btn" data-act="dq-reset" data-id="' + v.id + '">Check again</button></p>' : '') +
+    '</section>';
+}
+
+function dqHtml() {
+  const issues = dataIssues(store.live('vehicles'));
+  const nV = new Set(issues.map((i) => i.vehicleId)).size;
+  const groups = Object.keys(DQ_CHECKS).map((code) => ({ code, items: issues.filter((i) => i.code === code) })).filter((g) => g.items.length);
+  const body = groups.length
+    ? '<p class="small">Likely typos and missing basics. Tap a vehicle to fix it, or <b>OK as is</b> when the record is right. VINs are checked with their built-in check digit, which catches most typos.</p>' +
+      groups.map((g) => '<section class="dl-group"><h3>' + esc(DQ_CHECKS[g.code]) + ' <span class="muted">' + g.items.length + '</span></h3><ul class="dq-list">' +
+        g.items.map((i) => {
+          const v = store.byId('vehicles', i.vehicleId);
+          return '<li><button type="button" class="dq-row" data-act="open-vehicle" data-id="' + v.id + '"><b>' + esc(displayName(v)) + '</b><span>' + esc([v.year, v.makeModel].filter(Boolean).join(' ') + (v.vin && /vin/.test(g.code) ? ' · ' + v.vin : '')) + '</span><small class="' + i.level + '">' + esc(i.text) + '</small></button>' +
+            '<button type="button" class="btn small ghost" data-act="dq-ignore" data-id="' + v.id + '" data-code="' + i.code + '">OK as is</button></li>';
+        }).join('') + '</ul></section>').join('')
+    : '<div class="empty-note">' + icon('check', 'i big') + '<p><b>All clear.</b></p><p class="muted">Every vehicle on the board has a valid VIN, a tag, a registration date and recent mileage.</p></div>';
+  return '<div class="sheet-inner">' + head({ title: 'Data check', sub: issues.length ? issues.length + ' item' + (issues.length === 1 ? '' : 's') + ' on ' + nV + ' vehicle' + (nV === 1 ? '' : 's') : 'Nothing to fix' }) +
+    '<div class="sheet-body">' + body + '</div></div>';
+}
+
+// ------------------------------------------------------------ recently deleted
+
+function trashHtml() {
+  const items = recentlyDeleted(store.data);
+  const nameOf = (id) => { const v = store.byId('vehicles', id); return v ? displayName(v) : 'Vehicle'; };
+  const rows = items.map(({ collection: c, record: r, at }) => {
+    const v = c === 'vehicles' ? null : store.byId('vehicles', r.vehicleId);
+    let title, sub, art;
+    if (c === 'vehicles') {
+      const kids = ['services', 'photos', 'documents'].map((cc) => store.data[cc].filter((x) => x.deleted && x.deletedWith === r.id).length);
+      title = displayName(r);
+      sub = [[r.year, r.makeModel].filter(Boolean).join(' '), kids[0] ? kids[0] + ' service records' : '', kids[1] ? kids[1] + ' pictures' : '', kids[2] ? kids[2] + ' documents' : ''].filter(Boolean).join(' · ');
+      art = vehicleSvg(r.type);
+    } else if (c === 'services') {
+      title = nameOf(r.vehicleId) + ' · ' + (r.category || 'Service record');
+      sub = [fmtDate(r.date), r.vendor, fmtMoney(r.cost)].filter(Boolean).join(' · ');
+      art = icon('wrench', 'i big');
+    } else if (c === 'photos') {
+      title = nameOf(r.vehicleId) + ' · ' + (r.kind === 'receipt' ? 'Receipt' : 'Picture');
+      sub = r.caption || fmtDate(isoDate(new Date(r.takenAt)));
+      art = '<span class="thumb mini"><img data-photo="' + r.id + '" alt=""></span>';
+    } else {
+      title = nameOf(r.vehicleId) + ' · ' + (r.docType || 'Document');
+      sub = r.title || r.fileName || '';
+      art = icon('file', 'i big');
+    }
+    const parentGone = v && v.deleted;
+    return '<li class="trash-row"><span class="trash-art">' + art + '</span><span class="trash-main"><b>' + esc(title) + '</b>' + (sub ? '<span>' + esc(sub) + '</span>' : '') +
+      '<small>Deleted ' + esc(relTime(at)) + (r.deletedBy ? ' by ' + esc(r.deletedBy) : '') + '</small></span>' +
+      (parentGone ? '<small class="muted">Restore ' + esc(displayName(v)) + ' first</small>' : '<button type="button" class="btn small" data-act="restore" data-c="' + c + '" data-id="' + r.id + '">' + icon('restore') + 'Restore</button>') + '</li>';
+  });
+  const body = rows.length
+    ? '<p class="small">Deleted vehicles, service records, pictures and documents can be restored for 30 days. Restoring a vehicle brings back everything deleted with it.</p><ul class="trash-list">' + rows.join('') + '</ul>'
+    : '<div class="empty-note">' + icon('restore', 'i big') + '<p>Nothing deleted in the last 30 days.</p></div>';
+  return '<div class="sheet-inner">' + head({ title: 'Recently deleted', sub: 'Kept for 30 days' }) + '<div class="sheet-body">' + body + '</div></div>';
+}
+
+// ------------------------------------------------------------ documents
+// Recall letters, registration cards, titles, insurance cards, warranties.
+// A picture is shrunk to 2200 px (still readable); a PDF is kept as is.
+
+const docUrlCache = new Map();
+const isImageDoc = (d) => /^image\//.test((d && d.mimeType) || '');
+
+async function docBlob(d) {
+  let b = await store.getBlob(d.id);
+  if ((!b || !b.full) && d.driveId && drive.tokenValid()) {
+    const full = await drive.downloadBlob(d.driveId);
+    b = { full, thumb: null };
+    if (isImageDoc(d)) { try { b.thumb = await resize(await loadBitmap(full), 360, 0.72); } catch (e) { /* not a picture after all */ } }
+    await store.putBlob(d.id, b);
+  }
+  return b || null;
+}
+
+function hydrateDocs(root) {
+  for (const img of $$('img[data-doc]', root)) {
+    const d = store.byId('documents', img.dataset.doc);
+    if (!d) continue;
+    const size = img.dataset.size === 'full' ? 'full' : 'thumb';
+    const key = d.id + ':' + size;
+    const miss = () => img.closest('.doc-thumb, .doc-view')?.classList.add('missing');
+    if (docUrlCache.has(key)) { img.src = docUrlCache.get(key); continue; }
+    docBlob(d).then((b) => {
+      const x = b && (size === 'full' ? b.full : b.thumb || b.full);
+      if (!x) return miss();
+      const u = URL.createObjectURL(x);
+      docUrlCache.set(key, u);
+      img.src = u;
+    }).catch(miss);
+  }
+}
+
+function docState(d) {
+  if (d.docType === 'Recall') return d.status === 'Closed' ? { cls: 'ok', text: 'Recall closed' } : { cls: 'shop', text: 'Open recall' };
+  if (!d.expires) return null;
+  const t = isoDate(), soon = isoDate(new Date(Date.now() + 30 * 86400000));
+  if (d.expires < t) return { cls: 'oos', text: 'Expired ' + fmtDate(d.expires) };
+  if (d.expires <= soon) return { cls: 'shop', text: 'Expires ' + fmtDate(d.expires) };
+  return { cls: '', text: 'Expires ' + fmtDate(d.expires) };
+}
+const docRank = (d) => (d.docType === 'Recall' && d.status !== 'Closed' ? 0 : (docState(d) || {}).cls ? 1 : 2);
+const docArt = (d, size) => (isImageDoc(d) ? '<img data-doc="' + d.id + '"' + (size ? ' data-size="' + size + '"' : '') + ' alt="">' : '<span class="doc-pdf">PDF</span>');
+const fmtSize = (n) => (n > 1e6 ? (n / 1e6).toFixed(1) + ' MB' : Math.max(1, Math.round(n / 1e3)) + ' KB');
+
+function docsTabHtml(v) {
+  if (sheet.doc) return docFormHtml(v, sheet.doc);
+  if (sheet.docView) {
+    const d = store.byId('documents', sheet.docView);
+    if (d && !d.deleted) return docViewHtml(d);
+    sheet.docView = null;
+  }
+  const list = store.docsFor(v.id).sort((a, b) => docRank(a) - docRank(b));
+  return '<div class="row-wrap"><button type="button" class="btn primary" data-act="doc-camera">' + icon('camera') + 'Scan with camera</button>' +
+    '<button type="button" class="btn ghost" data-act="doc-file">' + icon('file') + 'Choose file (PDF or picture)</button></div>' +
+    (list.length ? '<ul class="doc-list">' + list.map((d) => {
+      const st = docState(d);
+      return '<li><button type="button" class="doc-row" data-act="doc-open" data-id="' + d.id + '"><span class="doc-thumb">' + docArt(d) + '</span>' +
+        '<span class="doc-main"><span class="doc-type">' + esc(d.docType || 'Document') + '</span><b>' + esc(d.title || d.docType || 'Document') + '</b>' +
+        '<small>' + esc([d.issued ? 'Issued ' + fmtDate(d.issued) : '', d.driveId ? '' : 'Not in Drive yet'].filter(Boolean).join(' · ')) + '</small></span>' +
+        (st ? '<span class="badge ' + st.cls + '">' + esc(st.text) + '</span>' : '') + '</button></li>';
+    }).join('') + '</ul>'
+      : '<div class="empty-note">' + icon('file', 'i big') + '<p>No documents yet.</p><p class="muted">Add recall letters, the registration card, title, insurance card and warranty papers. Open recalls and expiration dates show up as reminders.</p></div>');
+}
+
+function docViewHtml(d) {
+  const st = docState(d);
+  return '<button type="button" class="btn small ghost back-btn" data-act="doc-back">‹ All documents</button>' +
+    '<div class="doc-view' + (isImageDoc(d) ? '' : ' pdf') + '">' + (isImageDoc(d) ? '<img data-doc="' + d.id + '" data-size="full" alt="' + esc(d.title || '') + '">' : '<span class="doc-pdf big">PDF</span><span>' + esc(d.fileName || 'Document') + (d.size ? ' · ' + fmtSize(d.size) : '') + '</span>') + '</div>' +
+    '<section class="dl-group"><dl class="dl">' +
+    '<div><dt>Type</dt><dd>' + esc(d.docType || '—') + (st ? ' <span class="badge ' + st.cls + '">' + esc(st.text) + '</span>' : '') + '</dd></div>' +
+    '<div class="wide-sm"><dt>Title</dt><dd>' + esc(d.title || '—') + '</dd></div>' +
+    '<div><dt>Issued</dt><dd>' + esc(fmtDate(d.issued) || '—') + '</dd></div>' +
+    '<div><dt>Expires</dt><dd>' + esc(fmtDate(d.expires) || '—') + '</dd></div>' +
+    '</dl></section>' +
+    (d.notes ? '<section class="dl-group"><h3>Notes</h3><p class="notes">' + esc(d.notes) + '</p></section>' : '') +
+    '<div class="row-wrap">' +
+    '<button type="button" class="btn" data-act="doc-view-file" data-id="' + d.id + '">' + icon('file') + (isImageDoc(d) ? 'Open full size' : 'Open PDF') + '</button>' +
+    '<button type="button" class="btn ghost" data-act="doc-download" data-id="' + d.id + '">' + icon('download') + 'Download</button>' +
+    (d.driveId ? '<a class="btn ghost" target="_blank" rel="noopener" href="' + drive.fileLink(d.driveId) + '">' + icon('drive') + 'Drive</a>' : '') +
+    (d.docType === 'Recall' ? '<button type="button" class="btn ghost" data-act="doc-toggle" data-id="' + d.id + '">' + (d.status === 'Closed' ? 'Reopen recall' : '✓ Mark recall closed') + '</button>' : '') +
+    '</div>' +
+    '<div class="row-between sticky-actions"><button type="button" class="btn ghost danger-text" data-act="doc-delete" data-id="' + d.id + '">' + icon('trash') + 'Delete</button>' +
+    '<button type="button" class="btn primary" data-act="doc-edit" data-id="' + d.id + '">' + icon('edit') + 'Edit</button></div>';
+}
+
+function docFormHtml(v, s) {
+  const pf = s.pending;
+  const preview = pf ? '<div class="doc-preview">' + (pf.url ? '<img src="' + pf.url + '" alt="">' : '<span class="doc-pdf">PDF</span>') + '<span>' + esc(pf.fileName || '') + ' · ' + fmtSize(pf.full.size) + '</span></div>' : '';
+  return '<form id="docForm" class="form" autocomplete="off"><fieldset><legend>' + (s.id ? 'Edit document' : 'New document') + '</legend>' + preview +
+    '<div class="grid">' +
+    '<label class="field"><span>Type</span><select name="docType">' + DOC_TYPES.map((t) => '<option' + (s.docType === t ? ' selected' : '') + '>' + t + '</option>').join('') + '</select></label>' +
+    '<label class="field" id="docStatusField"' + (s.docType === 'Recall' ? '' : ' hidden') + '><span>Recall status</span><select name="status"><option' + (s.status !== 'Closed' ? ' selected' : '') + '>Open</option><option' + (s.status === 'Closed' ? ' selected' : '') + '>Closed</option></select></label>' +
+    '<label class="field wide"><span>Title</span><input type="text" name="title" value="' + esc(s.title || '') + '" placeholder="e.g. Brake hose recall letter"></label>' +
+    '<label class="field"><span>Issued / dated</span><input type="date" name="issued" value="' + esc(s.issued || '') + '"></label>' +
+    '<label class="field"><span>Expires</span><input type="date" name="expires" value="' + esc(s.expires || '') + '"></label>' +
+    '<label class="field wide"><span>Notes</span><textarea name="notes" rows="3">' + esc(s.notes || '') + '</textarea></label>' +
+    '</div>' + (s.fromPhoto ? '<p class="hint">The picture moves from Photos to Documents.</p>' : '') + '</fieldset>' +
+    '<div class="row-between sticky-actions">' + (s.id ? '<button type="button" class="btn ghost danger-text" data-act="doc-delete">' + icon('trash') + 'Delete</button>' : '<span></span>') +
+    '<div class="row-end"><button type="button" class="btn ghost" data-act="doc-cancel">Cancel</button><button type="submit" class="btn primary">Save document</button></div></div></form>';
+}
+
+async function processDocFile(f) {
+  const isPdf = f.type === 'application/pdf' || /\.pdf$/i.test(f.name);
+  if (isPdf) {
+    if (f.size > 20e6) throw new Error('That PDF is over 20 MB. Save a smaller copy and try again.');
+    return { full: f, thumb: null, fileName: f.name, mimeType: 'application/pdf', url: '' };
+  }
+  const bmp = await loadBitmap(f);
+  const full = await resize(bmp, 2200, 0.85), thumb = await resize(bmp, 360, 0.72);
+  return { full, thumb, fileName: (f.name || 'scan').replace(/\.[^.]+$/, '') + '.jpg', mimeType: 'image/jpeg', url: URL.createObjectURL(thumb) };
+}
+
+async function addDoc(camera) {
+  const files = await pickFiles(camera ? $('#fileCamera') : $('#fileDoc'));
+  if (!files.length) return;
+  const f = files[0];
+  try {
+    const pending = await processDocFile(f);
+    const base = camera ? '' : f.name.replace(/\.[^.]+$/, '');
+    sheet.doc = { docType: /recall|campaign|\bcil\b|notice/i.test(base) ? 'Recall' : 'Other', title: base, issued: isoDate(), status: 'Open', pending };
+    sheet.docView = null;
+    renderSheet();
+  } catch (e) { toast(e.message || 'Could not read that file', { error: true }); }
+}
+
+async function saveDoc() {
+  const f = $('#docForm');
+  const fd = new FormData(f);
+  const s = sheet.doc;
+  const fields = {
+    docType: fd.get('docType') || 'Other', title: String(fd.get('title') || '').trim(), issued: fd.get('issued') || '', expires: fd.get('expires') || '',
+    notes: String(fd.get('notes') || '').trim()
+  };
+  fields.status = fields.docType === 'Recall' ? (fd.get('status') || 'Open') : '';
+  let id = s.id;
+  if (id) {
+    await store.save('documents', { ...store.byId('documents', id), ...fields });
+  } else {
+    id = uid();
+    const pf = s.pending;
+    await store.putBlob(id, { full: pf.full, thumb: pf.thumb || null });
+    const rec = { id, vehicleId: sheet.id, ...fields, fileName: pf.fileName, mimeType: pf.mimeType, size: pf.full.size, createdAt: nowIso() };
+    const ph = s.fromPhoto ? store.byId('photos', s.fromPhoto) : null;
+    if (ph && ph.driveId) rec.driveId = ph.driveId;   // the same file in Drive: no second upload
+    await store.save('documents', rec);
+    if (ph) {
+      // The picture leaves Photos (its Drive file now belongs to the document).
+      await store.remove('photos', ph.id, { movedTo: id, driveTrashed: true });
+      const owner = store.byId('vehicles', ph.vehicleId);
+      if (owner && owner.coverPhotoId === ph.id) await store.save('vehicles', { ...owner, coverPhotoId: '' });
+      for (const x of store.live('services').filter((y) => (y.photoIds || []).includes(ph.id))) await store.save('services', { ...x, photoIds: x.photoIds.filter((y) => y !== ph.id) });
+    }
+  }
+  docUrlCache.forEach((u, k) => { if (k.startsWith(id + ':')) docUrlCache.delete(k); });
+  sheet.doc = null; sheet.docView = id;
+  renderBoard(); renderSheet();
+  toast('Document saved');
+}
+
+// ------------------------------------------------------------ Samsara mileage
+// The Samsara odometer report (CSV or Excel): every truck's mileage at once.
+
+async function startSamsara() {
+  const files = await pickFiles($('#fileSamsara'));
+  if (!files.length) return;
+  const f = files[0];
+  openSheet({ kind: 'samsara', busy: true, fileName: f.name });
+  try {
+    const rows = /\.csv$/i.test(f.name) || /csv|text\/plain/.test(f.type) ? parseCsv(await f.text()) : await excel.readTable(f);
+    sheet = { kind: 'samsara', fileName: f.name, plan: planMileageImport(store.data.vehicles, rows) };
+  } catch (e) {
+    sheet = { kind: 'samsara', fileName: f.name, plan: { error: e.message || String(e) } };
+  }
+  renderSheet();
+}
+
+function samsaraHtml() {
+  const s = sheet;
+  let body;
+  if (s.busy) body = '<p class="muted">Reading ' + esc(s.fileName) + '…</p>';
+  else if (s.plan.error) body = '<p class="error-text">' + esc(s.plan.error) + '</p><p class="small">In Samsara, open the vehicle odometer report (or the Vehicles list), export it as CSV or Excel, and pick that file here. Vehicles are matched by VIN, then by the New ID or ID # in the Samsara name, then by tag.</p>';
+  else {
+    const it = s.plan.items;
+    const up = it.filter((x) => x.change === 'up'), lower = it.filter((x) => x.change === 'lower'), same = it.filter((x) => x.change === 'same');
+    const rows = up.concat(lower);
+    const diff = (x) => (x.to > x.from ? '+' : '−') + fmtMiles(Math.abs(x.to - x.from)) + ' mi';
+    body = '<p>Found readings for <b>' + it.length + '</b> vehicle' + (it.length === 1 ? '' : 's') + ' in <b>' + esc(s.fileName) + '</b>.</p><ul class="bullets">' +
+      '<li><b>' + up.length + '</b> with a newer, higher reading (checked)</li>' +
+      (lower.length ? '<li><b>' + lower.length + '</b> lower than the app (not checked: usually a typo or a replaced gauge)</li>' : '') +
+      (same.length ? '<li><b>' + same.length + '</b> already up to date</li>' : '') +
+      (s.plan.unmatched.length ? '<li><b>' + s.plan.unmatched.length + '</b> row' + (s.plan.unmatched.length === 1 ? '' : 's') + ' match no vehicle (skipped)</li>' : '') + '</ul>' +
+      (s.plan.km ? '<p class="muted small">The file is in kilometers; readings were converted to miles.</p>' : '') +
+      (rows.length ? '<form id="samsaraForm" autocomplete="off"><div class="preview"><table><thead><tr><th></th><th>Vehicle</th><th>In the app</th><th>Samsara</th><th>Change</th></tr></thead><tbody>' +
+        rows.map((x) => '<tr class="' + x.change + '"><td><input type="checkbox" name="s-' + x.vehicleId + '"' + (x.change === 'up' ? ' checked' : '') + ' aria-label="Update ' + esc(x.name) + '"></td><td><b>' + esc(x.name) + '</b></td><td>' + esc(fmtMiles(x.from) || '—') + '</td><td>' + esc(fmtMiles(x.to)) + '<small> ' + esc(fmtDate(x.date)) + '</small></td><td>' + esc(diff(x)) + '</td></tr>').join('') +
+        '</tbody></table></div>' +
+        (s.plan.unmatched.length ? '<details><summary>Rows with no matching vehicle (' + s.plan.unmatched.length + ')</summary><ul class="bullets small">' + s.plan.unmatched.slice(0, 60).map((n) => '<li>' + esc(n) + '</li>').join('') + '</ul></details>' : '') +
+        '<div class="row-end sticky-actions"><button type="button" class="btn ghost" data-act="close">Cancel</button><button type="submit" class="btn primary">Update mileage</button></div></form>'
+        : '<p class="muted">Nothing to update.</p>');
+  }
+  return '<div class="sheet-inner">' + head({ title: 'Import Samsara mileage', sub: s.fileName || '' }) + '<div class="sheet-body">' + body + '</div></div>';
+}
+
+async function applySamsara(form) {
+  const updates = [];
+  for (const x of sheet.plan.items) {
+    const cb = form.elements['s-' + x.vehicleId];
+    const v = store.byId('vehicles', x.vehicleId);
+    if (cb && cb.checked && v) updates.push({ ...v, mileage: x.to, mileageUpdated: x.date });
+  }
+  if (!updates.length) { toast('No vehicles checked.', { error: true }); return; }
+  await store.saveMany('vehicles', updates);
+  closeSheet(); renderBoard();
+  toast('Mileage updated for ' + updates.length + ' vehicle' + (updates.length === 1 ? '' : 's') + ' from Samsara');
+}
+
+// ------------------------------------------------------------ QR stickers
+// Avery 5163 / 8163 (2" x 4", 10 per sheet) or the weatherproof 5523. Each
+// sticker's QR code opens the vehicle in this app.
+
+function labelCandidates() {
+  const all = store.live('vehicles').filter((x) => !isArchived(x));
+  const order = (x) => TYPES.findIndex((t) => t.id === x.type);
+  return (sheet.loc === 'all' ? all : all.filter((x) => x.location === sheet.loc)).sort((a, b) => order(a) - order(b) || cmp(a, b));
+}
+function readLabelsForm() {
+  const f = $('#labelsForm');
+  if (f) sheet.sel = $$('input[name="lab"]', f).filter((x) => x.checked).map((x) => x.value);
+}
+
+function labelsHtml() {
+  const list = labelCandidates();
+  if (!sheet.sel) sheet.sel = list.map((x) => x.id);
+  const n = list.filter((x) => sheet.sel.includes(x.id)).length;
+  const sheets = Math.ceil((n + sheet.skip) / 10);
+  return '<div class="sheet-inner">' + head({ title: 'Print QR stickers', sub: n + ' sticker' + (n === 1 ? '' : 's') + (n ? ' · ' + sheets + ' sheet' + (sheets === 1 ? '' : 's') : '') }) + '<div class="sheet-body">' +
+    (sheet.back ? '<button type="button" class="btn small ghost back-btn" data-act="labels-back">‹ ' + esc(displayName(store.byId('vehicles', sheet.back) || {})) + '</button>' : '') +
+    '<p class="small">Prints on <b>Avery 5163</b> or <b>8163</b> label sheets (2″ × 4″, 10 per page). For stickers on the trucks, use the weatherproof <b>Avery 5523</b> (same size). Put one on the driver\'s door jamb or the visor: scanning it with the <b>Scan</b> button (or the phone camera) opens that vehicle.</p>' +
+    '<div class="seg">' + [{ id: 'all', name: 'All' }].concat(store.locations()).map((l) => '<button type="button" class="seg-btn' + (sheet.loc === l.id ? ' on' : '') + '" data-act="labels-loc" data-loc="' + esc(l.id) + '">' + esc(l.name) + '</button>').join('') + '</div>' +
+    '<form id="labelsForm" onsubmit="return false"><div class="row-between"><div class="row-wrap"><button type="button" class="btn small ghost" data-act="labels-all">Select all</button><button type="button" class="btn small ghost" data-act="labels-none">Select none</button></div>' +
+    '<label class="field inline"><span>Start at sticker</span><select name="labelSkip">' + Array.from({ length: 10 }, (_, i) => '<option value="' + i + '"' + (sheet.skip === i ? ' selected' : '') + '>' + (i + 1) + (i ? '' : ' (new sheet)') + '</option>').join('') + '</select></label></div>' +
+    '<ul class="label-pick">' + list.map((x) => '<li><label><input type="checkbox" name="lab" value="' + x.id + '"' + (sheet.sel.includes(x.id) ? ' checked' : '') + '><b>' + esc(displayName(x)) + '</b><span>' + esc([x.year, x.makeModel].filter(Boolean).join(' ')) + '</span></label></li>').join('') + '</ul></form>' +
+    '<p class="muted small">“Start at sticker” skips the stickers already used on a partly used sheet (1 = top left, 2 = top right, then down the page).</p>' +
+    '<div class="row-end sticky-actions"><button type="button" class="btn ghost" data-act="close">Cancel</button><button type="button" class="btn primary" data-act="labels-print">' + icon('print') + 'Print stickers</button></div>' +
+    '</div></div>';
+}
+
+// ------------------------------------------------------------ scanner
+// The Scan button: a QR sticker opens its vehicle; a VIN barcode (door jamb)
+// or a typed New ID works too.
+
+function vehicleFromCode(text) {
+  const raw = String(text || '').trim();
+  const live = store.live('vehicles');
+  try {
+    const u = new URL(raw);
+    const id = u.searchParams.get('v');
+    if (id) return live.find((x) => x.id === id) || null;
+  } catch (e) { /* not a link */ }
+  let vin = normVin(raw);
+  if (vin.length === 18 && vin[0] === 'I') vin = vin.slice(1);   // "I" import mark on door-jamb barcodes
+  return live.find((x) => vin && normVin(x.vin) === vin) || matchPhotoToVehicle(raw, live) || null;
+}
+
+let stopScan = null;
+async function openScanner() {
+  const d = $('#scanDlg');
+  d.innerHTML = '<div class="scan-inner"><div class="scan-top"><b>Scan a vehicle</b><button type="button" class="icon-btn light" data-scan="close" aria-label="Close">' + icon('close') + '</button></div>' +
+    '<div class="scan-view"><video id="scanVideo" playsinline muted></video><div class="scan-frame"></div></div>' +
+    '<p class="scan-hint" id="scanHint">Point the camera at the QR sticker or the VIN barcode on the door jamb.</p></div>';
+  d.showModal();
+  const close = () => { if (stopScan) stopScan(); stopScan = null; if (d.open) d.close(); };
+  d.onclick = (e) => { if (e.target.closest('[data-scan="close"]')) close(); };
+  d.onclose = () => { if (stopScan) stopScan(); stopScan = null; };
+  try {
+    stopScan = await startScanner($('#scanVideo'), (text) => {
+      stopScan = null;
+      close();
+      const v = vehicleFromCode(text);
+      if (v) { if (navigator.vibrate) navigator.vibrate(20); openVehicle(v.id); }
+      else toast('No vehicle matches that code: ' + String(text).slice(0, 60), { error: true, timeout: 7000 });
+    });
+  } catch (e) {
+    const h = $('#scanHint');
+    if (h) h.textContent = (e && e.name === 'NotAllowedError') ? 'Camera access was blocked. Allow the camera for this site in the browser settings, then try again.' : (e.message || 'The camera could not start.');
+  }
+}
+
+// Opened from a sticker (…/?v=<id>): show that vehicle, after the first sync
+// if this device doesn't have it yet.
+let pendingLink = null;
+function openLinked(id) {
+  const v = store.byId('vehicles', id);
+  if (v && !v.deleted) { pendingLink = null; openVehicle(id); return true; }
+  return false;
+}
+
 // ------------------------------------------------------------ dialog clicks
 
 async function onSheetClick(e) {
   const b = e.target.closest('[data-act], [data-tab]');
   if (e.target === $('#sheet')) { closeSheet(); return; }   // backdrop
   if (!b) return;
-  if (b.dataset.tab) { sheet.tab = b.dataset.tab; sheet.svc = null; renderSheet(); $('.sheet-body')?.scrollTo(0, 0); return; }
+  if (b.dataset.tab) { sheet.tab = b.dataset.tab; sheet.svc = null; sheet.doc = null; sheet.docView = null; renderSheet(); $('.sheet-body')?.scrollTo(0, 0); return; }
   const act = b.dataset.act;
   const v = sheet && sheet.id ? store.byId('vehicles', sheet.id) : null;
   switch (act) {
@@ -1109,20 +1632,24 @@ async function onSheetClick(e) {
       if (sheet.mode === 'new') closeSheet(); else { sheet.mode = 'view'; sheet.draft = null; renderSheet(); }
       break;
     case 'delete-vehicle':
-      if (!(await confirmBox({ title: 'Delete ' + displayName(v) + '?', text: 'Its service records and pictures are deleted too (from every synced device).', ok: 'Delete', danger: true }))) return;
-      for (const s of store.servicesFor(v.id)) await store.remove('services', s.id);
-      for (const p of store.photosFor(v.id)) await store.remove('photos', p.id);
+      if (!(await confirmBox({ title: 'Delete ' + displayName(v) + '?', text: 'Its service records, pictures and documents go with it, on every synced device. You can restore it from Settings → Recently deleted for 30 days.', ok: 'Delete', danger: true }))) return;
+      for (const s of store.servicesFor(v.id)) await store.remove('services', s.id, { deletedWith: v.id });
+      for (const p of store.photosFor(v.id)) await store.remove('photos', p.id, { deletedWith: v.id });
+      for (const d of store.docsFor(v.id)) await store.remove('documents', d.id, { deletedWith: v.id });
       await store.remove('vehicles', v.id);
-      closeSheet(); renderBoard(); toast(displayName(v) + ' deleted');
+      closeSheet(); renderBoard();
+      toast(displayName(v) + ' deleted', { action: 'Undo', timeout: 8000, onAction: async () => { await store.restore('vehicles', v.id); renderBoard(); toast(displayName(v) + ' restored'); } });
       break;
     case 'new-service': sheet.svc = { date: isoDate(), category: SERVICE_CATEGORIES[0], photoIds: [] }; renderSheet(); break;
     case 'edit-service': sheet.svc = JSON.parse(JSON.stringify(store.byId('services', b.dataset.id))); renderSheet(); break;
     case 'cancel-service': sheet.svc = null; renderSheet(); break;
     case 'delete-service': {
-      if (!(await confirmBox({ title: 'Delete this service record?', text: 'Its receipt pictures are deleted too.', ok: 'Delete', danger: true }))) return;
-      for (const pid of sheet.svc.photoIds || []) await store.remove('photos', pid);
-      await store.remove('services', sheet.svc.id);
-      sheet.svc = null; renderSheet(); toast('Service record deleted');
+      if (!(await confirmBox({ title: 'Delete this service record?', text: 'Its receipt pictures go with it. You can restore it from Settings → Recently deleted for 30 days.', ok: 'Delete', danger: true }))) return;
+      const sid = sheet.svc.id;
+      for (const pid of sheet.svc.photoIds || []) await store.remove('photos', pid, { deletedWith: sid });
+      await store.remove('services', sid);
+      sheet.svc = null; renderSheet(); renderBoard();
+      toast('Service record deleted', { action: 'Undo', timeout: 8000, onAction: async () => { await store.restore('services', sid); renderBoard(); renderSheet(); } });
       break;
     }
     case 'receipt-camera': addReceipt(true); break;
@@ -1170,7 +1697,73 @@ async function onSheetClick(e) {
     case 'photos-zip': startPhotoImport('zip'); break;
     case 'photos-folder': startPhotoImport('folder'); break;
     case 'do-photos': doPhotoImport(!!($('#phCover') || {}).checked); break;
-    case 'open-vehicle': openVehicle(b.dataset.id); break;
+    case 'open-vehicle': openVehicle(b.dataset.id, 'details', sheet.kind); break;
+    case 'back': openSheet({ kind: sheet.back }); break;
+    case 'labels-back': openVehicle(sheet.back); break;
+    case 'dq-ignore': case 'dq-reset': {
+      const x = store.byId('vehicles', b.dataset.id);
+      if (!x) return;
+      const dqIgnore = act === 'dq-reset' ? [] : [...new Set((x.dqIgnore || []).concat(b.dataset.code))];
+      await store.save('vehicles', { ...x, dqIgnore });
+      renderBoard(); sheet.keepScroll = true; renderSheet();
+      toast(act === 'dq-reset' ? 'Checking ' + displayName(x) + ' again' : 'Marked OK as is');
+      break;
+    }
+    case 'trash': openSheet({ kind: 'trash' }); break;
+    case 'restore': {
+      const n = await store.restore(b.dataset.c, b.dataset.id);
+      renderBoard(); sheet.keepScroll = true; renderSheet();
+      toast('Restored' + (n > 1 ? ' with ' + (n - 1) + ' related item' + (n === 2 ? '' : 's') : ''));
+      break;
+    }
+    case 'samsara': startSamsara(); break;
+    case 'labels': openSheet({ kind: 'labels', loc: 'all', sel: null, skip: 0 }); break;
+    case 'label-one': openSheet({ kind: 'labels', loc: 'all', sel: [v.id], skip: 0, back: v.id }); break;
+    case 'labels-loc': readLabelsForm(); sheet.loc = b.dataset.loc; sheet.sel = null; renderSheet(); break;
+    case 'labels-all': case 'labels-none': readLabelsForm(); sheet.sel = act === 'labels-all' ? labelCandidates().map((x) => x.id) : []; sheet.keepScroll = true; renderSheet(); break;
+    case 'labels-print': {
+      readLabelsForm();
+      const list = labelCandidates().filter((x) => sheet.sel.includes(x.id));
+      if (!list.length) { toast('Pick at least one vehicle.', { error: true }); return; }
+      b.disabled = true;
+      try { await printLabels(list, { skip: sheet.skip }); } catch (err) { toast(err.message || String(err), { error: true }); }
+      b.disabled = false;
+      break;
+    }
+    case 'print-vehicle': {
+      const cover = coverPhoto(v);
+      const coverUrl = cover ? await photoUrl(cover, 'full').catch(() => null) : null;
+      try { await printVehicle(v, { coverUrl, artUrl: VEHICLE_PICTURES[v.type] || '' }); } catch (err) { toast(err.message || String(err), { error: true }); }
+      break;
+    }
+    case 'doc-camera': addDoc(true); break;
+    case 'doc-file': addDoc(false); break;
+    case 'doc-open': sheet.docView = b.dataset.id; renderSheet(); $('.sheet-body')?.scrollTo(0, 0); break;
+    case 'doc-back': sheet.docView = null; sheet.doc = null; renderSheet(); break;
+    case 'doc-edit': { const x = store.byId('documents', b.dataset.id); sheet.doc = { ...x }; renderSheet(); break; }
+    case 'doc-cancel': sheet.doc = null; renderSheet(); break;
+    case 'doc-toggle': {
+      const x = store.byId('documents', b.dataset.id);
+      await store.save('documents', { ...x, status: x.status === 'Closed' ? 'Open' : 'Closed' });
+      renderBoard(); renderSheet(); toast(x.status === 'Closed' ? 'Recall reopened' : 'Recall marked closed');
+      break;
+    }
+    case 'doc-view-file': case 'doc-download': {
+      const x = store.byId('documents', b.dataset.id);
+      const bl = await docBlob(x).catch(() => null);
+      if (!bl || !bl.full) { toast('This document isn\'t on this device yet. Sign in to sync first.', { error: true }); return; }
+      if (act === 'doc-download') downloadFile(bl.full, sync.docFileName(x));
+      else window.open(URL.createObjectURL(bl.full), '_blank', 'noopener');
+      break;
+    }
+    case 'doc-delete': {
+      const id = b.dataset.id || (sheet.doc && sheet.doc.id);
+      if (!(await confirmBox({ title: 'Delete this document?', text: 'You can restore it from Settings → Recently deleted for 30 days.', ok: 'Delete', danger: true }))) return;
+      await store.remove('documents', id);
+      sheet.doc = null; sheet.docView = null; renderBoard(); renderSheet();
+      toast('Document deleted', { action: 'Undo', timeout: 8000, onAction: async () => { await store.restore('documents', id); renderBoard(); renderSheet(); } });
+      break;
+    }
     case 'mileage-loc': sheet.loc = b.dataset.loc; renderSheet(); break;
     case 'unarchive':
       await store.save('vehicles', { ...v, status: 'Active', soldDate: '' });
@@ -1196,6 +1789,8 @@ function onSheetChange(e) {
     store.saveMeta({ ...store.data.meta, locations: store.locations().map((l) => (l.id === e.target.dataset.locName ? { ...l, name } : l)) }).then(renderBoard);
   }
   if (e.target.name === 'category') { const h = $('#dotHint'); if (h) h.hidden = e.target.value !== 'DOT Inspection'; }
+  if (e.target.name === 'labelSkip') sheet.skip = Number(e.target.value) || 0;
+  if (e.target.name === 'docType') { const f = $('#docStatusField'); if (f) f.hidden = e.target.value !== 'Recall'; }
 }
 
 // ------------------------------------------------------------ start-up
@@ -1204,12 +1799,14 @@ async function main() {
   const back = drive.handleRedirect();
   await store.load();
   await sync.init();
+  store.setActor(() => drive.getAuth().email || '');
   if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
 
   $('#q').addEventListener('input', (e) => { filter.q = e.target.value; renderBoard(); });
   $('#typeChips').addEventListener('click', (e) => { const c = e.target.closest('[data-type]'); if (c) { filter.type = c.dataset.type; renderBoard(); } });
   $('#toggleChips').addEventListener('click', (e) => {
-    if (e.target.closest('[data-open="archive"]')) { openSheet({ kind: 'archive' }); return; }
+    const o = e.target.closest('[data-open]');
+    if (o) { openSheet({ kind: o.dataset.open }); return; }
     const c = e.target.closest('[data-toggle]'); if (c) { filter[c.dataset.toggle] = !filter[c.dataset.toggle]; renderBoard(); }
   });
   $('#addBtn').addEventListener('click', () => newVehicle());
@@ -1218,18 +1815,24 @@ async function main() {
   $('#exportBtn').addEventListener('click', () => openSheet({ kind: 'export' }));
   $('#settingsBtn').addEventListener('click', () => openSheet({ kind: 'settings' }));
   $('#syncPill').addEventListener('click', onSyncPill);
+  $('#scanBtn').addEventListener('click', openScanner);
+  $('#dash').addEventListener('click', (e) => { const t = e.target.closest('[data-dash]'); if (t) { filter[t.dataset.dash] = !filter[t.dataset.dash]; renderBoard(); } });
+  $('#viewToggle').addEventListener('click', (e) => { const b = e.target.closest('[data-view]'); if (b) { LS.set('view', b.dataset.view); renderBoard(); } });
   const dlg = $('#sheet');
   dlg.addEventListener('click', onSheetClick);
   dlg.addEventListener('change', onSheetChange);
   dlg.addEventListener('submit', (e) => {
     if (e.target.id === 'svcForm') { e.preventDefault(); saveService(); }
     if (e.target.id === 'mileageForm') { e.preventDefault(); saveMileage(e.target); }
+    if (e.target.id === 'docForm') { e.preventDefault(); saveDoc(); }
+    if (e.target.id === 'samsaraForm') { e.preventDefault(); applySamsara(e.target); }
   });
   dlg.addEventListener('close', () => { sheet = null; });
   setupDrag();
 
   sync.onStatus(() => {
     renderSyncPill();
+    if (sync.status.state === 'done' && pendingLink) { renderBoard(); if (openLinked(pendingLink)) return; }
     if (sync.status.state === 'done') { renderBoard(); if (sheet && sheet.kind === 'vehicle' && sheet.mode === 'view' && !sheet.svc) { sheet.keepScroll = true; renderSheet(); } }
   });
   window.addEventListener('online', () => { renderSyncPill(); sync.schedule(500); });
@@ -1240,6 +1843,17 @@ async function main() {
 
   renderBoard();
   renderSyncPill();
+  const splash = $('#splash');
+  if (splash) { splash.classList.add('gone'); setTimeout(() => splash.remove(), 450); }
+
+  const linked = new URLSearchParams(location.search).get('v');
+  if (linked) {
+    history.replaceState(null, '', location.pathname + location.hash);
+    if (!openLinked(linked)) {
+      pendingLink = linked;
+      toast(drive.isConnected() ? 'Getting that vehicle from Google Drive…' : 'That vehicle isn\'t on this device. Connect Google Drive in Settings to sync.', { timeout: 6000 });
+    }
+  }
 
   if (back && back.ok) {
     toast('Connected to Google Drive');
@@ -1259,7 +1873,7 @@ async function main() {
     const hadController = !!navigator.serviceWorker.controller;
     let reloading = false;
     navigator.serviceWorker.addEventListener('controllerchange', () => {
-      if (!hadController || reloading || (sheet && (sheet.stage === 'working' || sheet.mode === 'edit' || sheet.mode === 'new' || sheet.svc))) return;
+      if (!hadController || reloading || (sheet && (sheet.stage === 'working' || sheet.mode === 'edit' || sheet.mode === 'new' || sheet.svc || sheet.doc))) return;
       reloading = true;
       location.reload();
     });
@@ -1271,5 +1885,6 @@ async function main() {
 
 main().catch((e) => {
   console.error(e);
+  document.getElementById('splash')?.remove();
   document.body.insertAdjacentHTML('afterbegin', '<div class="fatal">ABS Fleet could not start: ' + esc(e.message || e) + '</div>');
 });
