@@ -14,11 +14,12 @@ import {
 import { readZip } from './zip.js';
 import { loadBitmap, resize, processImport } from './images.js';
 import * as inbox from './inbox.js';
+import { renderPdf } from './pdfview.js';
 import { vehicleSvg, icon, VEHICLE_PICTURES } from './icons.js';
 import { startScanner } from './qr.js';
 import { printLabels, printVehicle } from './print.js';
 
-const APP_VERSION = '1.7.0';
+const APP_VERSION = '1.7.1';
 const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -1433,7 +1434,7 @@ function docsTabHtml(v) {
 function docViewHtml(d) {
   const st = docState(d);
   return '<button type="button" class="btn small ghost back-btn" data-act="doc-back">‹ All documents</button>' +
-    '<div class="doc-view' + (isImageDoc(d) ? '' : ' pdf') + '">' + (isImageDoc(d) ? '<img data-doc="' + d.id + '" data-size="full" alt="' + esc(d.title || '') + '">' : '<span class="doc-pdf big">PDF</span><span>' + esc(d.fileName || 'Document') + (d.size ? ' · ' + fmtSize(d.size) : '') + '</span>') + '</div>' +
+    '<button type="button" class="doc-view' + (isImageDoc(d) ? '' : ' pdf') + '" data-act="doc-view-file" data-id="' + d.id + '" title="Open">' + (isImageDoc(d) ? '<img data-doc="' + d.id + '" data-size="full" alt="' + esc(d.title || '') + '">' : '<span class="doc-pdf big">PDF</span><span>' + esc(d.fileName || 'Document') + (d.size ? ' · ' + fmtSize(d.size) : '') + '</span>') + '</button>' +
     '<section class="dl-group"><dl class="dl">' +
     '<div><dt>Type</dt><dd>' + esc(d.docType || '—') + (st ? ' <span class="badge ' + st.cls + '">' + esc(st.text) + '</span>' : '') + '</dd></div>' +
     '<div class="wide-sm"><dt>Title</dt><dd>' + esc(d.title || '—') + '</dd></div>' +
@@ -1489,6 +1490,37 @@ async function addDoc(camera) {
     sheet.docView = null;
     renderSheet();
   } catch (e) { toast(e.message || 'Could not read that file', { error: true }); }
+}
+
+// A document full screen inside the app: the pages of a PDF (pdf.js) or the
+// picture. Opening it in a new browser tab doesn't work on every device.
+async function openDocViewer(d, blob) {
+  const box = $('#lightbox');
+  const v = store.byId('vehicles', d.vehicleId) || {};
+  const isPdf = !isImageDoc(d);
+  const url = isPdf ? '' : URL.createObjectURL(blob);
+  box.innerHTML = '<div class="lb-inner"><div class="lb-top"><div><b>' + esc(displayName(v)) + '</b> · ' + esc(d.docType || 'Document') + '<small>' + esc(d.title || d.fileName || '') + '</small></div>' +
+    '<button type="button" class="icon-btn light" data-lb="close" aria-label="Close">' + icon('close') + '</button></div>' +
+    (isPdf ? '<div class="pdf-pages" id="pdfPages"><p class="pdf-note">Opening…</p></div>' : '<div class="lb-img"><img src="' + url + '" alt="' + esc(d.title || '') + '"></div>') +
+    '<div class="lb-bar"><span class="pdf-note" id="pdfInfo"></span>' +
+    (d.driveId ? '<a class="btn ghost light" target="_blank" rel="noopener" href="' + drive.fileLink(d.driveId) + '">' + icon('drive') + 'Drive</a>' : '') +
+    '<button type="button" class="btn ghost light" data-lb="save">' + icon('download') + 'Download</button></div></div>';
+  box.onclick = (e) => {
+    const b = e.target.closest('[data-lb]');
+    if (b && b.dataset.lb === 'close') box.close();
+    else if (b && b.dataset.lb === 'save') downloadFile(blob, sync.docFileName(d));
+  };
+  box.onclose = () => { if (url) URL.revokeObjectURL(url); box.onclose = null; };
+  box.showModal();
+  if (!isPdf) return;
+  const host = $('#pdfPages');
+  try {
+    const r = await renderPdf(blob, host);
+    const info = $('#pdfInfo');
+    if (info) info.textContent = r.pages + ' page' + (r.pages === 1 ? '' : 's') + (r.shown < r.pages ? ' (first ' + r.shown + ' shown; Download for all)' : '');
+  } catch (e) {
+    if (host && host.isConnected) host.innerHTML = '<p class="pdf-note">This PDF can\'t be shown here. Use <b>Download</b>' + (d.driveId ? ' or <b>Drive</b>' : '') + ' to open it.</p>';
+  }
 }
 
 async function saveDoc() {
@@ -1804,7 +1836,7 @@ async function onSheetClick(e) {
       const bl = await docBlob(x).catch(() => null);
       if (!bl || !bl.full) { toast('This document isn\'t on this device yet. Sign in to sync first.', { error: true }); return; }
       if (act === 'doc-download') downloadFile(bl.full, sync.docFileName(x));
-      else window.open(URL.createObjectURL(bl.full), '_blank', 'noopener');
+      else openDocViewer(x, bl.full);
       break;
     }
     case 'doc-delete': {
