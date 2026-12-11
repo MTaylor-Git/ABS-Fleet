@@ -26,17 +26,18 @@ jobs:
           node-version: 22
       - run: npm test
 
-  publish:
+  # Two jobs, as in GitHub's own Pages template: "build" uploads the site,
+  # "deploy" publishes it. In one job, the deploy step looked for the upload
+  # less than a second after it finished and often did not find it yet
+  # ("No artifacts named github-pages were found"). A failed deploy can also
+  # be re-run on its own now, without uploading the site a second time.
+  build:
     needs: test
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:
       contents: read
       pages: write
-      id-token: write
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/configure-pages@v5
@@ -47,5 +48,16 @@ jobs:
       - uses: actions/upload-pages-artifact@v3
         with:
           path: site
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
       - id: deployment
         uses: actions/deploy-pages@v4
