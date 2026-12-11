@@ -2,10 +2,13 @@
 //
 // Sign-in is Google's OAuth "token" flow by page redirect (no Google script,
 // works in an installed app on a phone). Scope drive.file: the app can only
-// see files it created itself (its ABS Fleet folder), nothing else in Drive.
+// see files it created itself (its ABS Fleet folder). Turning on "Vehicle
+// folders" (js/inbox.js) also asks for drive.readonly, so the app can read
+// the files people drop into the vehicle folders; it never changes them.
 // Every copy of the app (phone, desktop) uses the same Client ID, so they all
 // see the same folder.
 const SCOPE = 'https://www.googleapis.com/auth/drive.file';
+const SCOPE_READ = 'https://www.googleapis.com/auth/drive.readonly';
 const API = 'https://www.googleapis.com/drive/v3';
 const UPLOAD = 'https://www.googleapis.com/upload/drive/v3';
 const AUTH_KEY = 'absFleet.auth';
@@ -31,7 +34,7 @@ export function redirectUri() {
   return location.origin + location.pathname.replace(/index\.html$/, '');
 }
 
-export function signIn(clientId, { silent = false } = {}) {
+export function signIn(clientId, { silent = false, read = false } = {}) {
   if (!clientId) throw new Error('Add the Google Client ID in Settings first.');
   const state = (crypto.randomUUID ? crypto.randomUUID() : String(Math.random()).slice(2)) + (silent ? ':silent' : '');
   localStorage.setItem(STATE_KEY, state);
@@ -39,7 +42,7 @@ export function signIn(clientId, { silent = false } = {}) {
     client_id: clientId,
     redirect_uri: redirectUri(),
     response_type: 'token',
-    scope: SCOPE,
+    scope: read ? SCOPE + ' ' + SCOPE_READ : SCOPE,
     include_granted_scopes: 'true',
     state
   });
@@ -65,9 +68,12 @@ export function handleRedirect() {
   if (!token) return { error: 'No access token returned', silent };
   const granted = p.get('scope') || '';
   if (granted && !granted.includes(SCOPE)) return { error: 'Google Drive access was not allowed. Sign in again and tick the Drive box.', silent };
-  setAuth({ ...getAuth(), token, exp: Date.now() + (Number(p.get('expires_in')) || 3600) * 1000, connected: true });
+  setAuth({ ...getAuth(), token, exp: Date.now() + (Number(p.get('expires_in')) || 3600) * 1000, connected: true, scope: granted });
   return { ok: true, silent };
 }
+
+// Whether Google allowed reading the vehicle folders (drive.readonly).
+export const canReadFolders = () => (getAuth().scope || '').split(/\s+/).includes(SCOPE_READ);
 
 export function expireToken() { const a = getAuth(); delete a.token; delete a.exp; setAuth(a); }
 
@@ -152,6 +158,47 @@ export async function untrashFile(id) {
 export async function trashFile(id) {
   return api(API + '/files/' + encodeURIComponent(id) + '?fields=id', { method: 'PATCH', body: JSON.stringify({ trashed: true }), headers: { 'Content-Type': 'application/json; charset=UTF-8' } });
 }
+
+// ----- Reading the vehicle folders (needs drive.readonly)
+
+const LIST_FIELDS = 'nextPageToken,files(id,name,mimeType,parents,createdTime,modifiedTime,size,imageMediaMetadata(time))';
+
+async function listAll(q, max = 2000) {
+  const out = [];
+  let page = '';
+  do {
+    const j = await api(API + '/files?spaces=drive&pageSize=1000&fields=' + encodeURIComponent(LIST_FIELDS) + '&q=' + encodeURIComponent(q) + (page ? '&pageToken=' + encodeURIComponent(page) : ''));
+    out.push(...(j.files || []));
+    page = j.nextPageToken || '';
+  } while (page && out.length < max);
+  return out;
+}
+export const listChildren = (folderId) => listAll("'" + folderId + "' in parents and trashed = false");
+// PDFs and pictures added anywhere in Drive since a time (the caller keeps the
+// ones inside the watched folder).
+export const listCreatedSince = (iso) => listAll("createdTime > '" + iso + "' and trashed = false and (mimeType = 'application/pdf' or mimeType contains 'image/')", 500);
+export const foldersNamed = (name) => listAll("name = '" + String(name).replace(/'/g, "\\'") + "' and mimeType = 'application/vnd.google-apps.folder' and trashed = false and 'me' in owners", 20);
+export const getMeta = (id) => api(API + '/files/' + encodeURIComponent(id) + '?fields=id,name,mimeType,parents,trashed');
+
+// The text of a PDF or a picture: Google Drive reads it (with OCR) into a
+// temporary Google Doc in the ABS Fleet folder, which is exported as plain
+// text and deleted again.
+export async function extractText(fileId, parentId) {
+  const meta = { name: 'ABS Fleet - reading ' + fileId, mimeType: 'application/vnd.google-apps.document', appProperties: { absFleet: 'ocr' } };
+  if (parentId) meta.parents = [parentId];
+  const copy = await api(API + '/files/' + encodeURIComponent(fileId) + '/copy?fields=id', { method: 'POST', body: JSON.stringify(meta), headers: { 'Content-Type': 'application/json; charset=UTF-8' } });
+  try {
+    return await api(API + '/files/' + encodeURIComponent(copy.id) + '/export?mimeType=text%2Fplain', { as: 'text' });
+  } finally {
+    await api(API + '/files/' + encodeURIComponent(copy.id), { method: 'DELETE' }).catch(() => {});
+  }
+}
+
+export const folderIdFromLink = (s) => {
+  const t = String(s || '').trim();
+  const m = /\/folders\/([\w-]{10,})/.exec(t) || /[?&]id=([\w-]{10,})/.exec(t) || /^([\w-]{20,})$/.exec(t);
+  return m ? m[1] : '';
+};
 
 export const fileLink = (id) => 'https://drive.google.com/file/d/' + id + '/view';
 export const folderLink = (id) => 'https://drive.google.com/drive/folders/' + id;

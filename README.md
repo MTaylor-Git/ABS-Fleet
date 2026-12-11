@@ -51,6 +51,21 @@ Fleet records for Arkansas Beverage Sales: one app for the desktop and the phone
   folder per vehicle New ID, like the Drive folders *Fleet / Hot Springs / V174669 / IMG_7719.jpeg*.
   Each picture is shrunk to 1600 px (about 250 KB) and added to its vehicle; `T148702` matches
   `TR148702`. Pictures already imported from the same path are skipped.
+- **Vehicle folders in Drive.** Turn on **Settings → Vehicle folders in Drive** and anything
+  dropped into a vehicle's folder in Google Drive (for example *Fleet / Hot Springs / T091234*,
+  at any depth below it) is added to that vehicle on the next sync, at most every 3 minutes:
+  - Pictures go to **Photos**.
+  - PDFs, and pictures named like paperwork (*invoice*, *registration*, *warranty*...), go to
+    **Documents**. Google Drive reads the text (with OCR, through a temporary Google Doc that is
+    deleted right away), and the type, title, shop, number, date, total, labor, parts, tax and
+    odometer are filled in from it.
+  - A higher odometer reading updates the vehicle's mileage (never lower, never a jump of
+    150,000 miles or more). A paid **invoice** also adds a service record with its cost.
+  - The first look at the folder only counts what is already there: **Add them**, or **Skip them**
+    and pick up only files added from then on. Pictures imported earlier from a ZIP of the same
+    folders, and files deleted in the app, are not added again.
+  - The original files in Drive are never changed. The setting and its *Recently added* list are
+    kept on each device; turning it on on one device is enough.
 - **Excel export.** One workbook with Summary, All Vehicles, one sheet per location, Service
   Records (with links to the receipt pictures), Moves and Photos, in the ABS report style: bold
   Calibri, blue heading row, columns sized to fit, US Letter landscape. You can download it or
@@ -112,6 +127,13 @@ This uses the **ABS Agents** Google Cloud project you already have.
 The app asks for the narrowest Drive permission (`drive.file`), so it can see only the files it
 created. It cannot read anything else in your Drive.
 
+Turning on **Vehicle folders in Drive** also asks for read-only access to Drive (`drive.readonly`),
+so the app can read the files dropped into the vehicle folders. It still changes only its own
+files. While the Google Cloud app is unverified, Google shows *"Google hasn't verified this app"*:
+choose **Advanced → Go to ABS Fleet**. If Google refuses the permission, add
+`https://www.googleapis.com/auth/drive.readonly` under **Google Auth Platform → Data Access** in
+the Google Cloud project.
+
 ### 3. Load the vehicles
 On the computer, go to **Settings → Import from Excel** and pick *ABS Vehicle list - MASTER.xlsx*
 (download it from Drive first). Check the preview, then click **Import**. Sheets named for a place
@@ -147,6 +169,7 @@ whose browser has no built-in barcode reader (iPhone).
 | `js/model.js` | Data model, New ID rule, Excel import parsing, reminders, sync merge (no browser APIs, tested in Node) |
 | `js/store.js`, `js/db.js` | In-memory data plus IndexedDB on the device |
 | `js/drive.js`, `js/sync.js` | Google sign-in (OAuth token by redirect), Drive calls, two-way sync |
+| `js/inbox.js`, `js/images.js` | Files dropped into the vehicle folders in Drive; shrinking pictures |
 | `js/excel.js` | Excel export (house style) and import |
 | `js/qr.js`, `js/print.js` | QR codes and the scanner; sticker sheets and the one-page vehicle record |
 | `js/app.js`, `css/app.css`, `js/icons.js` | Screens, drag and drop, camera, vehicle drawings |

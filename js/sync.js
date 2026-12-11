@@ -5,9 +5,11 @@
 //   Exports/          Excel workbooks saved from the Export button
 // Each sync: download fleet-data.json, merge it with this device's copy (newest
 // change of each record wins), save the result here and upload it if anything
-// changed; then upload new photos and documents and trash deleted ones.
+// changed; then pick up files dropped into the vehicle folders (js/inbox.js),
+// upload new photos and documents and trash deleted ones.
 import * as drive from './drive.js';
 import * as store from './store.js';
+import * as inbox from './inbox.js';
 import { mergeData, signature, isoDate } from './model.js';
 
 let running = null;
@@ -73,7 +75,8 @@ async function pushData(folders) {
   }
 }
 
-export function syncNow() {
+// force: also look in the vehicle folders now (not only every 3 minutes).
+export function syncNow({ force = false } = {}) {
   if (running) return running;
   running = (async () => {
     if (!navigator.onLine) { set('offline'); return; }
@@ -85,6 +88,17 @@ export function syncNow() {
 
     // 1. Records first.
     await pushData(folders);
+
+    // 1b. Files dropped into the vehicle folders in Drive (when turned on).
+    let more = false;
+    if (inbox.isOn()) {
+      status.progress = 'Checking vehicle folders';
+      set('syncing');
+      const r = await inbox.scan({ force });
+      if (r && r.added && r.added.length) await pushData(folders);
+      more = !!(r && r.more);
+      status.progress = '';
+    }
 
     // 2. Pictures and documents restored from "Recently deleted": out of
     // Drive's trash (or uploaded again if Drive already emptied it).
@@ -150,6 +164,7 @@ export function syncNow() {
     status.progress = '';
     status.lastSync = new Date().toISOString();
     await store.setSetting('lastSync', status.lastSync);
+    if (more) schedule(1500);
     if (failed) set('error', failed + ' file' + (failed === 1 ? '' : 's') + ' could not be uploaded (' + lastError + '). They will be tried again on the next sync.');
     else set('done');
   })().catch((e) => {

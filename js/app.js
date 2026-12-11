@@ -12,11 +12,13 @@ import {
   vinCheck, dataIssues, DQ_CHECKS, DOC_TYPES, recentlyDeleted, parseCsv, planMileageImport
 } from './model.js';
 import { readZip } from './zip.js';
+import { loadBitmap, resize, processImport } from './images.js';
+import * as inbox from './inbox.js';
 import { vehicleSvg, icon, VEHICLE_PICTURES } from './icons.js';
 import { startScanner } from './qr.js';
 import { printLabels, printVehicle } from './print.js';
 
-const APP_VERSION = '1.6.0';
+const APP_VERSION = '1.7.0';
 const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -92,29 +94,6 @@ function pickFiles(input) {
 
 const urlCache = new Map();
 
-function loadBitmap(blob) {
-  if (window.createImageBitmap) {
-    return createImageBitmap(blob, { imageOrientation: 'from-image' }).catch(() => loadImg(blob));
-  }
-  return loadImg(blob);
-}
-function loadImg(blob) {
-  return new Promise((resolve, reject) => {
-    const img = new Image();
-    img.onload = () => resolve(img);
-    img.onerror = () => reject(new Error('Could not read that picture'));
-    img.src = URL.createObjectURL(blob);
-  });
-}
-function resize(src, max, quality) {
-  const w = src.width, h = src.height;
-  const k = Math.min(1, max / Math.max(w, h));
-  const c = document.createElement('canvas');
-  c.width = Math.max(1, Math.round(w * k));
-  c.height = Math.max(1, Math.round(h * k));
-  c.getContext('2d').drawImage(src, 0, 0, c.width, c.height);
-  return new Promise((resolve) => c.toBlob(resolve, 'image/jpeg', quality));
-}
 // Phone pictures are shrunk to 1600 px (about 250 KB) before saving.
 async function processImage(file) {
   const bmp = await loadBitmap(file);
@@ -913,13 +892,13 @@ function renderSyncPill() {
 async function onSyncPill() {
   if (!drive.isConnected()) return openSheet({ kind: 'settings' });
   if (!drive.tokenValid()) return startSignIn();
-  try { await sync.syncNow(); toast('Synced with Google Drive'); } catch (e) { if (!(e instanceof drive.AuthError)) toast(e.message, { error: true }); }
+  try { await sync.syncNow({ force: true }); toast('Synced with Google Drive'); } catch (e) { if (!(e instanceof drive.AuthError)) toast(e.message, { error: true }); }
 }
 function startSignIn(silent = false) {
   const id = clientId();
   if (!id) { openSheet({ kind: 'settings' }); toast('Add the Google Client ID first (see the setup steps).', { error: true }); return; }
   if (!navigator.onLine) { toast('You are offline.', { error: true }); return; }
-  drive.signIn(id, { silent });
+  drive.signIn(id, { silent, read: inbox.isOn() });
 }
 
 function syncStateHtml() {
@@ -957,6 +936,8 @@ function settingsHtml() {
     '<div class="field"><span>Authorized redirect URI</span><div class="copy-row"><code>' + esc(drive.redirectUri()) + '</code><button type="button" class="icon-btn tiny" data-act="copy" data-text="' + esc(drive.redirectUri()) + '">' + icon('copy') + '</button></div></div>' +
     '<button type="button" class="btn" data-act="save-client">Save Client ID</button></details></section>' +
 
+    folderCardHtml() +
+
     '<section class="card"><h3>' + icon('move') + 'Locations</h3><p class="small muted">The lots on the board. Rename one here; a location with vehicles in it can\'t be removed.</p>' +
     '<ul class="loc-list">' + locs.map((l) => '<li><input type="text" value="' + esc(l.name) + '" data-loc-name="' + esc(l.id) + '" aria-label="Location name"><span class="muted">' + counts(l.id) + '</span>' +
       '<button type="button" class="icon-btn tiny" data-act="remove-loc" data-loc="' + esc(l.id) + '"' + (counts(l.id) || locs.length < 2 ? ' disabled' : '') + ' aria-label="Remove">' + icon('trash') + '</button></li>').join('') + '</ul>' +
@@ -981,6 +962,84 @@ function settingsHtml() {
     '</section>' +
     '<p class="muted small center">Vehicles: ' + store.live('vehicles').length + ' · Service records: ' + store.live('services').length + ' · Pictures: ' + store.live('photos').length + '</p>' +
     '</div></div>';
+}
+
+// ------------------------------------------------------------ vehicle folders
+// Files dropped into a vehicle's folder in Google Drive (js/inbox.js).
+
+function folderCardHtml() {
+  const w = inbox.get();
+  const connected = drive.isConnected();
+  let body = '<p class="small">Drop PDFs and pictures into a vehicle\'s folder in Google Drive (for example <b>Fleet / Hot Springs / T091234</b>) and the app adds them to that vehicle on the next sync: pictures to Photos; estimates, invoices, registrations and other papers to Documents, with the type, date, total and odometer read from the file. A higher odometer reading updates the mileage, and a paid invoice also adds a service record. Your files in Drive are never changed.</p>';
+  if (!w.on) {
+    body += '<div class="row-wrap"><button type="button" class="btn primary" data-act="folders-on"' + (connected ? '' : ' disabled') + '>' + icon('drive') + 'Turn on</button></div>' +
+      (connected ? '' : '<p class="muted small">Connect Google Drive first.</p>');
+  } else if (!drive.canReadFolders()) {
+    body += '<p class="warn-box small">Google needs to allow the app to <b>read</b> your Drive folders. Tap below and sign in; if Google says the app is unverified, choose <b>Advanced</b> → <b>Go to ABS Fleet</b>.</p>' +
+      '<div class="row-wrap"><button type="button" class="btn primary" data-act="folders-allow">' + icon('drive') + 'Allow access</button><button type="button" class="btn ghost" data-act="folders-off">Turn off</button></div>';
+  } else {
+    if (w.folderId) body += '<p>Watching <a href="' + drive.folderLink(w.folderId) + '" target="_blank" rel="noopener">' + icon('drive') + esc(w.folderName || 'folder') + '</a>' + (w.lastScan ? ' · checked ' + esc(relTime(w.lastScan)) : '') + '.</p>';
+    else if (w.needsFolder) body += '<p class="warn-box small">No single folder named <b>Fleet</b> was found. Paste the link of the folder that holds the vehicle folders.</p>';
+    else body += '<p class="muted small">Looking for the Fleet folder on the next sync…</p>';
+    if (w.preview) {
+      const p = w.preview;
+      body += '<div class="warn-box"><p>Found <b>' + (p.docs + p.photos) + '</b> file' + (p.docs + p.photos === 1 ? '' : 's') + ' in ' + p.vehicles + ' vehicle folder' + (p.vehicles === 1 ? '' : 's') + ' that ' + (p.docs + p.photos === 1 ? 'is' : 'are') + ' not in the app yet: ' + p.docs + ' document' + (p.docs === 1 ? '' : 's') + ' and ' + p.photos + ' picture' + (p.photos === 1 ? '' : 's') + '.</p>' +
+        '<div class="row-wrap"><button type="button" class="btn primary" data-act="folders-all">Add them</button><button type="button" class="btn ghost" data-act="folders-new">Skip them; only new files from now on</button></div></div>';
+    }
+    if (w.error) body += '<p class="error-text small">' + esc(w.error) + '</p>';
+    body += '<div class="row-wrap"><button type="button" class="btn" data-act="folders-check"' + (w.folderId ? '' : ' disabled') + '>' + icon('sync') + 'Check now</button><button type="button" class="btn ghost" data-act="folders-off">Turn off</button></div>' +
+      '<details' + (w.needsFolder ? ' open' : '') + '><summary>' + (w.folderId ? 'Use a different folder' : 'Choose the folder') + '</summary>' +
+      '<label class="field"><span>Google Drive folder link</span><input type="text" id="folderLinkInput" placeholder="https://drive.google.com/drive/folders/…" spellcheck="false"></label>' +
+      '<button type="button" class="btn" data-act="folders-set">Use this folder</button></details>';
+    const log = (w.log || []).slice(0, 12);
+    if (log.length) {
+      body += '<h4 class="small-head">Recently added</h4><ul class="pickup-log">' + log.map((e) => '<li><button type="button" class="pickup-row' + (e.kind === 'error' ? ' bad' : '') + '" data-act="open-vehicle" data-id="' + esc(e.vehicleId) + '">' +
+        '<b>' + esc(e.unit || '') + '</b><span>' + esc(e.text || '') + (e.changes && e.changes.length ? ' · ' + esc(e.changes.join(', ')) : '') + '</span><small>' + esc(relTime(e.at)) + ' · ' + esc(e.path || '') + '</small></button></li>').join('') + '</ul>';
+    }
+  }
+  return '<section class="card" id="folderCard"><h3>' + icon('file') + 'Vehicle folders in Drive</h3>' + body + '</section>';
+}
+
+function refreshFolderCard() {
+  const c = sheet && sheet.kind === 'settings' && $('#folderCard');
+  const input = $('#folderLinkInput');
+  if (c && !(input && (input.value || document.activeElement === input))) c.outerHTML = folderCardHtml();
+}
+
+function onPickup(result) {
+  refreshFolderCard();
+  if (!result || !result.added || !result.added.length) return;
+  const ok = result.added.filter((e) => e.kind !== 'error');
+  renderBoard();
+  if (sheet && sheet.kind === 'vehicle' && sheet.mode === 'view' && !sheet.svc && !sheet.doc && ok.some((e) => e.vehicleId === sheet.id)) { sheet.keepScroll = true; renderSheet(); }
+  if (!ok.length) return;
+  const docs = ok.filter((e) => e.kind === 'doc').length, pics = ok.length - docs;
+  const miles = ok.filter((e) => (e.changes || []).some((c) => /^mileage/.test(c))).length;
+  const one = ok.length === 1 ? ok[0] : null;
+  const text = one ? one.unit + ': ' + one.text + (one.changes.length ? ' · ' + one.changes.join(', ') : '')
+    : 'Added from Drive: ' + [docs ? docs + ' document' + (docs === 1 ? '' : 's') : '', pics ? pics + ' picture' + (pics === 1 ? '' : 's') : ''].filter(Boolean).join(', ') + (miles ? ' · mileage updated on ' + miles : '');
+  toast(text, { timeout: 9000, action: one ? 'Open' : '', onAction: one ? () => openVehicle(one.vehicleId, one.kind === 'doc' ? 'docs' : 'photos') : null });
+}
+
+async function folderAction(act) {
+  if (act === 'folders-on') {
+    inbox.turnOn();
+    if (!drive.canReadFolders()) { toast('Google will ask to allow reading your Drive folders.'); setTimeout(() => startSignIn(), 900); return; }
+  } else if (act === 'folders-allow') { startSignIn(); return; }
+  else if (act === 'folders-off') { inbox.turnOff(); return; }
+  else if (act === 'folders-all' || act === 'folders-new') inbox.acceptPreview(act === 'folders-all' ? 'all' : 'new');
+  else if (act === 'folders-check') inbox.requestFull();
+  else if (act === 'folders-set') {
+    const id = drive.folderIdFromLink(($('#folderLinkInput') || {}).value);
+    if (!id) { toast('Paste the link of a Google Drive folder.', { error: true }); return; }
+    try {
+      const m = await drive.getMeta(id);
+      if (m.mimeType !== 'application/vnd.google-apps.folder') throw new Error('That link is a file, not a folder.');
+      inbox.setFolder(m.id, m.name);
+    } catch (e) { if (e instanceof drive.AuthError) return startSignIn(); toast(e.message || String(e), { error: true }); return; }
+  }
+  if (!drive.tokenValid()) return startSignIn();
+  try { await sync.syncNow({ force: true }); } catch (e) { if (!(e instanceof drive.AuthError)) toast(e.message, { error: true }); }
 }
 
 // ------------------------------------------------------------ export
@@ -1195,15 +1254,6 @@ function photoImportHtml() {
       '<div class="row-end sticky-actions"><button type="button" class="btn ghost" data-act="close">Cancel</button><button type="button" class="btn primary" data-act="do-photos"' + (n ? '' : ' disabled') + '>Import ' + n + ' picture' + (n === 1 ? '' : 's') + '</button></div>';
   }
   return '<div class="sheet-inner">' + head({ title: 'Import photos' }) + '<div class="sheet-body">' + body + '</div></div>';
-}
-
-// Keep a JPEG that is already small; otherwise shrink to 1600 px.
-async function processImport(blob) {
-  const bmp = await loadBitmap(blob);
-  try {
-    const small = (blob.type === 'image/jpeg') && Math.max(bmp.width, bmp.height) <= 1600 && blob.size <= 700000;
-    return { full: small ? blob : await resize(bmp, 1600, 0.82), thumb: await resize(bmp, 360, 0.72) };
-  } finally { if (bmp.close) bmp.close(); }
 }
 
 async function doPhotoImport(useAsCover = false) {
@@ -1668,6 +1718,7 @@ async function onSheetClick(e) {
     }
     case 'sign-in': startSignIn(); break;
     case 'sync-now': onSyncPill(); break;
+    case 'folders-on': case 'folders-allow': case 'folders-off': case 'folders-all': case 'folders-new': case 'folders-check': case 'folders-set': folderAction(act); break;
     case 'disconnect':
       if (!(await confirmBox({ title: 'Disconnect Google Drive?', text: 'Data stays on this device and in Drive; this device just stops syncing.', ok: 'Disconnect' }))) return;
       await drive.disconnect(); renderSyncPill(); renderSheet();
@@ -1830,6 +1881,7 @@ async function main() {
   dlg.addEventListener('close', () => { sheet = null; });
   setupDrag();
 
+  inbox.onChange((w, result) => onPickup(result));
   sync.onStatus(() => {
     renderSyncPill();
     if (sync.status.state === 'done' && pendingLink) { renderBoard(); if (openLinked(pendingLink)) return; }
@@ -1857,7 +1909,8 @@ async function main() {
 
   if (back && back.ok) {
     toast('Connected to Google Drive');
-    sync.syncNow().catch(() => {});
+    sync.syncNow({ force: true }).catch(() => {});
+    if (inbox.isOn()) openSheet({ kind: 'settings' });
   } else if (back && back.error && !back.silent) {
     toast('Google sign-in: ' + back.error, { error: true, timeout: 8000 });
   } else if (drive.isConnected()) {

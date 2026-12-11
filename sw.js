@@ -1,10 +1,10 @@
 // Service worker: keeps the app working offline. Network first for the app's
 // own files (so a new version shows as soon as it is online), the saved copy
 // when offline. Google sign-in and Drive calls are never cached.
-const CACHE = 'abs-fleet-v12';
+const CACHE = 'abs-fleet-v13';
 const SHELL = [
   './', 'index.html', 'config.js', 'manifest.webmanifest', 'css/app.css',
-  'js/app.js', 'js/model.js', 'js/db.js', 'js/store.js', 'js/drive.js', 'js/sync.js', 'js/excel.js', 'js/icons.js', 'js/zip.js', 'js/qr.js', 'js/print.js',
+  'js/app.js', 'js/model.js', 'js/db.js', 'js/store.js', 'js/drive.js', 'js/sync.js', 'js/excel.js', 'js/icons.js', 'js/zip.js', 'js/qr.js', 'js/print.js', 'js/images.js', 'js/inbox.js',
   'icons/icon.svg', 'icons/icon-192.png', 'icons/icon-512.png', 'icons/apple-touch-icon.png', 'icons/icon-maskable-512.png',
   'icons/vehicles/truck.webp', 'icons/vehicles/trailer.webp', 'icons/vehicles/box.webp', 'icons/vehicles/van.webp', 'icons/vehicles/car.webp',
   'vendor/exceljs.min.js', 'vendor/qrcode.js'
