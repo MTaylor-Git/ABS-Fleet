@@ -14,6 +14,8 @@
 //   documents { id, vehicleId, docType, title, status ('Open'|'Closed' for a
 //               recall), issued, expires, notes, fileName, mimeType, size,
 //               driveId?, driveTrashed?, createdAt, updatedAt, deleted? }
+// A picture or document picked up from a vehicle folder in Drive also carries
+// source (its path under the watched folder) and sourceDriveId.
 // A deleted record also carries deletedAt / deletedBy, and deletedWith (the
 // vehicle or service record it was deleted with) so a restore brings it back.
 //   meta      { locations: [{ id, name }], updatedAt }
@@ -384,7 +386,7 @@ export function soldDateFrom(notes) {
   const m = /\bsold\s*:?\s*(\d{1,2})[\/.](\d{1,2})[\/.](\d{2,4})/i.exec(String(notes || ''));
   return m ? parseDateLoose(m[1] + '/' + m[2] + '/' + m[3]) : '';
 }
-// The New ID, without a label in front: "6BAY-T091082" -> T091082,
+// The New ID, without a label in front: "6BAY-T091234" -> T091234,
 // "22724-V174665" -> V174665 (route 724), "NEW T259783" -> T259783.
 export function cleanUnitId(v) {
   const raw = text(v).toUpperCase().replace(/^NEW\s+/, '').replace(/\s+/g, ' ').trim();
@@ -642,8 +644,177 @@ export function dataIssues(vehicles, today = new Date()) {
 
 // --------------------------------------------------------- documents
 
-export const DOC_TYPES = ['Recall', 'Registration', 'Title', 'Insurance', 'Warranty', 'Inspection', 'Other'];
+export const DOC_TYPES = ['Estimate', 'Invoice', 'Recall', 'Registration', 'Title', 'Insurance', 'Warranty', 'Inspection', 'Other'];
 export const isDocFileName = (name) => /\.(pdf|jpe?g|png|webp|heic|heif|gif)$/i.test(String(name || ''));
+
+
+// ------------------------------------------- files dropped in Drive folders
+// A watched Drive folder (e.g. "Fleet") holds a folder per vehicle, named by
+// its New ID: "Hot Springs/T091234/12.7.26". Only files inside a vehicle
+// folder (at any depth below it) belong to that vehicle.
+
+export function vehicleForFolderPath(path, vehicles) {
+  const folders = String(path || '').split(/[\\/]+/).filter(Boolean).slice(0, -1).reverse();
+  for (const f of folders) {
+    const v = matchPhotoToVehicle(f, vehicles);
+    if (v) return v;
+  }
+  return null;
+}
+
+// A picture whose name says it is paperwork goes to Documents, not Photos.
+export const docLikeName = (name) => /\b(estimate|quote|invoice|receipt|registration|title|recall|insurance|warranty|inspection|cil|work ?order|bill)\b/i.test(String(name || '').replace(/[_.-]+/g, ' '));
+
+const money = (s) => { const n = Number(String(s).replace(/[$,\s]/g, '')); return isNaN(n) ? null : n; };
+const maxMoney = (text, re) => {
+  let best = null;
+  for (const m of text.matchAll(re)) { const n = money(m[m.length - 1]); if (n !== null && (best === null || n > best)) best = n; }
+  return best;
+};
+const countOf = (text, re) => (text.match(re) || []).length;
+const titleCase = (s) => s.toLowerCase().replace(/(^|[\s&/-])([a-z])/g, (m, a, b) => a + b.toUpperCase()).replace(/\b(Llc|Inc)\b/g, (x) => x === 'Llc' ? 'LLC' : 'Inc');
+
+const VENDOR_WORDS = ['Tractor', 'Truck', 'Trucks', 'Motors', 'Motor', 'Automotive', 'Auto', 'Tire', 'Tires', 'Service', 'Services', 'Repair', 'Diesel',
+  'Equipment', 'Ford', 'Chevrolet', 'Chevy', 'Dodge', 'Toyota', 'Nissan', 'Peterbilt', 'Kenworth', 'Freightliner', 'Inc', 'LLC', 'Co', 'Company',
+  'Garage', 'Collision', 'Glass', 'Lube', 'Leasing', 'Rental', 'Penske', 'Ryder', 'Trailers', 'Center'];
+const VENDOR_RE = new RegExp('\\b((?:[A-Z][A-Za-z\'.&-]*)(?:[ \\t]+(?:[A-Z][A-Za-z\'.&-]*|&|of)){0,4}[ \\t]+(?:' +
+  VENDOR_WORDS.map((w) => w + '|' + w.toUpperCase()).join('|') + '))\\b\\.?', 'g');
+const NOT_VENDOR = /beverage|^(the|all|customer|service|total|shop|outsource|your|our|this|we|please)\b/i;
+
+const DATE_RES = [
+  /\b(\d{1,2})\/(\d{1,2})\/(\d{4}|\d{2})\b/g,
+  /\b(\d{4})-(\d{2})-(\d{2})\b/g,
+  /\b(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)[a-z]*\.?\s+(\d{1,2}),?\s+(\d{4})\b/gi
+];
+function firstDate(text, today) {
+  const max = (today.getFullYear() + 1) + '-12-31';
+  let best = null;
+  for (const re of DATE_RES) {
+    for (const m of text.matchAll(re)) {
+      let iso = '';
+      if (/^\d{4}$/.test(m[1])) iso = m[1] + '-' + m[2] + '-' + m[3];
+      else if (/^\d/.test(m[1])) iso = parseDateLoose(m[1] + '/' + m[2] + '/' + m[3]);
+      else iso = m[3] + '-' + pad(MONTHS.indexOf(m[1].slice(0, 3).toLowerCase()) + 1) + '-' + pad(m[2]);
+      const [y, mo, d] = iso.split('-').map(Number);
+      if (!(y >= 2000 && mo >= 1 && mo <= 12 && d >= 1 && d <= 31) || iso > max) continue;
+      if (!best || m.index < best.at) best = { iso, at: m.index };
+      break;
+    }
+  }
+  return best ? best.iso : '';
+}
+
+// The odometer: a 4-7 digit number shortly after "odometer", "mileage",
+// "miles" or "usage" (never a $ amount, a year or a phone number).
+function findMileage(text) {
+  for (const k of text.matchAll(/\b(odometer|odom|odo|mileage|miles in|miles|mi in|usage 1|hubometer)\b/gi)) {
+    const win = text.slice(k.index + k[0].length, k.index + k[0].length + 40);
+    for (const m of win.matchAll(/(\$\s?)?(\d{1,3}(?:,\d{3})+|\d+)(\.\d+)?(-\d)?/g)) {
+      if (m[1] || m[4]) continue;
+      const n = Number(m[2].replace(/,/g, ''));
+      if (/^(19|20)\d\d$/.test(m[2]) && !m[3]) continue;
+      if (n >= 1000 && n <= 3000000) return Math.round(n);
+    }
+  }
+  return null;
+}
+
+const SCORES = [
+  ['Estimate', /\b(estimates?|quotes?|quotation)\b/gi, 2],
+  ['Invoice', /\b(invoice|receipt|paid in full|amount paid|total due|amount due|balance due|thank you for your business)\b/gi, 1],
+  ['Recall', /\b(recall|safety campaign|customer interest|cil)\b/gi, 2],
+  ['Registration', /\b(registration|renewal notice|license plate)\b/gi, 1],
+  ['Title', /\b(certificate of title|title number|lienholder)\b/gi, 2],
+  ['Insurance', /\b(insurance|insured|policy (?:number|period))\b/gi, 1],
+  ['Warranty', /\bwarranty\b/gi, 1],
+  ['Inspection', /\b(inspection|inspector)\b/gi, 1]
+];
+
+// What a document says about itself: its type, shop, number, date, totals,
+// odometer and the work, from its text (read by Google Drive) and its file
+// name. Everything is a best guess; any of it can be blank.
+export function readDocInfo(text, fileName = '', today = new Date()) {
+  const t = String(text || '').replace(/\\([*_[\]#])/g, '$1').replace(/\r/g, '');
+  const base = String(fileName || '').replace(/\.(?=[a-z0-9]*[a-z])[a-z0-9]{2,5}$/i, '');   // "12.7.26" has no extension
+  let docType = 'Other', top = 0;
+  for (const [type, re, w] of SCORES) {
+    const s = (countOf(t, re) + 3 * countOf(base, re)) * w;
+    if (s > top) { top = s; docType = type; }
+  }
+  if (top < 2) docType = 'Other';
+
+  const vendors = new Map();
+  for (const m of t.matchAll(VENDOR_RE)) {
+    const name = m[1].trim();
+    if (NOT_VENDOR.test(name) || name.split(/\s+/).length < 2) continue;
+    const key = name.toLowerCase();
+    vendors.set(key, { name, n: ((vendors.get(key) || {}).n || 0) + 1 });
+  }
+  const vendorHit = [...vendors.values()].sort((a, b) => b.n - a.n)[0];
+  const vendor = vendorHit ? (vendorHit.name === vendorHit.name.toUpperCase() ? titleCase(vendorHit.name) : vendorHit.name) : '';
+
+  const nums = new Map();
+  for (const m of t.matchAll(/\b(?:estimate|invoice|quote|work order|repair order|ro|order|ticket)\s*(?:#|no\.?|number)?\s*:?\s*#?\s*([A-Z0-9]{1,6}-\s?[A-Z0-9]{3,}|[A-Z0-9]{4,})\b/gi)) {
+    const n = m[1].replace(/\s+/g, '').toUpperCase();
+    if (!/\d/.test(n) || /^(19|20)\d\d$/.test(n)) continue;
+    nums.set(n, (nums.get(n) || 0) + 1);
+  }
+  const number = [...nums.entries()].sort((a, b) => b[1] - a[1])[0]?.[0] || '';
+
+  const date = firstDate(t, today) || parseDateLoose(base) || '';
+  const total = maxMoney(t, /\b(?:grand total|total due|amount due|balance due|invoice total|total)\s*:?\s*\$\s*([\d,]+\.\d{2})/gi);
+  const labor = maxMoney(t, /\blabor\b[^$\n]{0,15}\$\s*([\d,]+\.\d{2})/gi);
+  const parts = maxMoney(t, /\bparts?\b[^$\n]{0,15}\$\s*([\d,]+\.\d{2})/gi);
+  const tax = maxMoney(t, /\b(?:sales )?tax\b[^$\n]{0,10}\$\s*([\d,]+\.\d{2})/gi);
+  const mileage = findMileage(t);
+
+  let work = '';
+  const w = /(?:complaint|concern|customer states|customer request|work requested|reason for (?:visit|repair)|description of work|job description)\s*[:-]\s*([^\n]{4,120})/i.exec(t);
+  if (w) {
+    work = w[1].replace(/\s+/g, ' ').trim()
+      .replace(/^(the\s+)?customer\s+/i, '').replace(/^(wants|requests|requested|states|would like)\s+(a\s+|an\s+)?/i, '')
+      .replace(/^(quote|estimate|price)\s+(on|for)\s+/i, '').replace(/[.\s]+$/, '');
+    if (work === work.toUpperCase()) work = work.toLowerCase();
+    work = work.slice(0, 80);
+  }
+
+  const dateLike = /^\s*\d{1,2}[./-]\d{1,2}[./-]\d{2,4}\s*$/.test(base);
+  let title = [vendor, docType === 'Other' ? '' : docType.toLowerCase(), number].filter(Boolean).join(' ');
+  if (title && !vendor && !number) title = '';
+  if (title && work) title += ' – ' + work;
+  if (!title) title = base && !dateLike ? base : (docType === 'Other' ? 'Document' : docType) + (work ? ' – ' + work : '');
+  title = title.charAt(0).toUpperCase() + title.slice(1);
+
+  const lines = [];
+  const amounts = [total !== null ? 'Total ' + fmtMoney(total) : '', labor ? 'Labor ' + fmtMoney(labor) : '', parts ? 'Parts ' + fmtMoney(parts) : '', tax ? 'Tax ' + fmtMoney(tax) : ''].filter(Boolean);
+  if (amounts.length) lines.push(amounts.join(' · '));
+  if (mileage) lines.push('Odometer ' + fmtMiles(mileage));
+  return { docType, vendor, number, date, total, labor, parts, tax, mileage, work, title, notes: lines.join('\n') };
+}
+
+// The vehicle changes a picked-up document brings: a higher odometer reading
+// (never lower, never a jump of 150,000+ miles, never older than the last).
+export function mileageFromDoc(v, info, today = isoDate()) {
+  if (!v || !info || !info.mileage || v.type === 'trailer') return null;
+  const cur = Number(v.mileage) || 0;
+  if (cur && (info.mileage <= cur || info.mileage - cur > 150000)) return null;
+  const date = info.date && info.date <= today ? info.date : today;
+  if (v.mileageUpdated && date < v.mileageUpdated) return null;
+  return { mileage: info.mileage, mileageUpdated: date };
+}
+
+// A paid invoice also becomes a service record.
+export function serviceFromDoc(v, info, docId) {
+  if (!v || !info || info.docType !== 'Invoice' || info.total === null || info.total === undefined) return null;
+  const all = (info.work + ' ' + info.title).toLowerCase();
+  const category = /\btires?\b/.test(all) ? 'Tires' : /\bbrakes?\b/.test(all) ? 'Brakes' : /oil change|\bpm\b|lube|preventive/.test(all) ? 'Oil Change / PM'
+    : /dot|annual inspection/.test(all) ? 'DOT Inspection' : 'Repair';
+  return {
+    vehicleId: v.id, date: info.date || isoDate(), mileage: info.mileage || '', vendor: info.vendor || '', category,
+    description: (info.work ? info.work.charAt(0).toUpperCase() + info.work.slice(1) : info.title) + ' (invoice in Documents)',
+    cost: info.total, invoiceNo: info.number || '', photoIds: [], documentId: docId || ''
+  };
+}
 
 // ------------------------------------------------------ recently deleted
 
