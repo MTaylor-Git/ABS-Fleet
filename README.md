@@ -161,14 +161,16 @@ the sync button says **Sign in to sync**, tap it.
 ## For developers
 Plain HTML, CSS and JavaScript modules, with no build step and no npm packages. The libraries are
 checked in under `vendor/` and load only when needed: ExcelJS 4.4.0 (MIT) for export and import,
-qrcode-generator 1.4.4 (MIT) for the stickers, and jsQR 1.4.0 (Apache-2.0) for scanning on phones
-whose browser has no built-in barcode reader (iPhone).
+qrcode-generator 1.4.4 (MIT) for the stickers, jsQR 1.4.0 (Apache-2.0) for scanning on phones
+whose browser has no built-in barcode reader (iPhone), and pdf.js 4.10.38 (Apache-2.0, legacy
+build) to show PDFs inside the app.
 
 | File | What it does |
 |---|---|
 | `js/model.js` | Data model, New ID rule, Excel import parsing, reminders, sync merge (no browser APIs, tested in Node) |
 | `js/store.js`, `js/db.js` | In-memory data plus IndexedDB on the device |
 | `js/drive.js`, `js/sync.js` | Google sign-in (OAuth token by redirect), Drive calls, two-way sync |
+| `js/pdfview.js` | Shows a PDF's pages inside the app (Open PDF) |
 | `js/inbox.js`, `js/images.js` | Files dropped into the vehicle folders in Drive; shrinking pictures |
 | `js/excel.js` | Excel export (house style) and import |
 | `js/qr.js`, `js/print.js` | QR codes and the scanner; sticker sheets and the one-page vehicle record |
